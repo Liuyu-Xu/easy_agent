@@ -43,7 +43,8 @@ class HubTests(HubFixture, unittest.TestCase):
             ({"input_keys": ["a", "a"]}, ValueError), ({"input_keys": [" a", "b"]}, ValueError),
             ({"input_keys": ["", "b"]}, ValueError), ({"rules": [" ", "b"]}, ValueError),
             ({"rules": ("a", "b")}, TypeError), ({"rules": ["a", 1]}, TypeError),
-            ({"prompt": "override"}, TypeError), ({"output_schema": dict}, TypeError),
+            ({"task": "override"}, TypeError), ({"prompt": "override"}, TypeError),
+            ({"output_schema": dict}, TypeError),
         ]:
             with self.subTest(change=change), self.assertRaises(error):
                 HubNode(**{**base, **change})

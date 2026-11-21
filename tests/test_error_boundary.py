@@ -150,7 +150,7 @@ class ErrorBoundaryTests(unittest.TestCase):
 
     def test_log_create_write_and_read_errors_share_safe_presentation(self):
         store = EventStore(self.root / "events")
-        with patch.object(Path, "touch", side_effect=OSError(MARKER)):
+        with patch.object(Path, "open", side_effect=OSError(MARKER)):
             self.safe_failure(lambda: store.start_run("create"), LoggingError)
         store.start_run("write")
         with patch.object(Path, "open", side_effect=OSError(MARKER)):
@@ -159,9 +159,23 @@ class ErrorBoundaryTests(unittest.TestCase):
         with patch.object(Path, "exists", side_effect=OSError(MARKER)):
             self.safe_failure(lambda: store.query(run_id="write"), LoggingError)
 
+    def test_buffered_audit_failure_prevents_business_callback(self):
+        called = []
+
+        class Business(Node):
+            def process(self, info):
+                called.append(info)
+                return info
+
+        graph = self.graph(Business())
+        with patch.object(Path, "open") as open_log:
+            open_log.return_value.flush.side_effect = OSError(MARKER)
+            self.safe_failure(lambda: graph.run([Info("start")]), LoggingError)
+        self.assertEqual(called, [])
+
     def test_start_run_failure_is_safe_and_keeps_its_run_id(self):
         graph = self.graph(Echo())
-        with patch.object(graph._event_store, "start_run", side_effect=LoggingError(MARKER)):
+        with patch.object(graph._event_store, "open_writer", side_effect=LoggingError(MARKER)):
             error = self.safe_failure(lambda: graph.run([Info("start")])[0], LoggingError)
         self.assertIsNotNone(error.run_id)
         self.assertIsNone(graph._last_run_id)

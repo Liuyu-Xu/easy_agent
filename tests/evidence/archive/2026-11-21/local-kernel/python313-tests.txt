@@ -1,0 +1,7 @@
+Executing <Task finished name='Task-2260' coro=<Graph.arun() done, defined at D:\project\easy_agent\easy_agent\graph.py:879> result=[Info(id='1b27... data='start')] created at D:\anaconda3\Lib\asyncio\tasks.py:410> took 0.290 seconds
+D:\project\easy_agent\tests\test_v02.py:124: DeprecationWarning: retry 已弃用；请改用表示总机会数的 max_attempts
+  graph = Graph(execution="async", retry=0, timeout=1)
+----------------------------------------------------------------------
+Ran 305 tests in 14.113s
+
+OK

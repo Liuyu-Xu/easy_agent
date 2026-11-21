@@ -1,4 +1,4 @@
-"""Easy Agent v0.3 public API."""
+"""Easy Agent public API."""
 
 from .errors import (
     ConfigurationError,
@@ -16,13 +16,21 @@ from .errors import (
     UnsupportedFeatureError,
 )
 from .graph import Graph
+from .component import Component
 from .info import Info
 from .node import Node
 from .hub import HubNode
 from .tools import Tool
+from .run_store import ApprovalDecision, ApprovalRequest, RunCheckpoint, RunStatus, RunStore
 
 __all__ = [
     "Graph",
+    "Component",
+    "RunStore",
+    "RunStatus",
+    "RunCheckpoint",
+    "ApprovalRequest",
+    "ApprovalDecision",
     "Node",
     "HubNode",
     "Tool",

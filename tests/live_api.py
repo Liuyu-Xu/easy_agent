@@ -69,11 +69,32 @@ def run_live(env_file, round_name):
         report['cases'].append(current)
 
         async def async_case():
-            graph = capture_graph(env_file=env_file, execution='async', timeout=30,
-                                  max_output_tokens=32, max_attempts=1)
-            graph.llm = Node(prompt='Reply with only the sum of a and b as one digit. No explanations.')
-            outputs = await graph.arun([Info({'a': 3, 'b': 4})])
-            return inspect_success(graph, outputs, ('7',), values['LLM_API_KEY'], 1, values['LLM_MODEL_ID'])
+            class ValidateDigit(Node):
+                def process(self, info):
+                    digit = info.text.strip()
+                    if len(digit) != 1 or digit not in '0123456789':
+                        raise ValueError('Expected a single digit')
+                    return Info(digit)
+
+            graph = capture_graph(
+                name='workflow', env_file=env_file, execution='async', timeout=30,
+                max_output_tokens=32, max_attempts=1,
+            )
+            stage = Graph(name='sum')
+            stage.calculate = Node('Reply with only the sum of a and b as one digit. No explanations.')
+            stage.validate = ValidateDigit()
+            stage.calculate.send_to(stage.validate)
+            graph.involve(nodes=[stage], relations=[], start=[stage], end=[stage])
+            outputs = await graph.arun([Info({'a': 3, 'b': 4})], max_steps=2, max_model_requests=1)
+            inspected = inspect_success(graph, outputs, ('7',), values['LLM_API_KEY'], 1, values['LLM_MODEL_ID'])
+            run_id = inspected['run_id']
+            attempts = graph.logs(run_id=run_id, category='node', event_type='NodeAttemptStarted')
+            paths = [attempt['data']['node_name'] for attempt in attempts]
+            budget_counts = graph.logs(run_id=run_id, event_type='GraphRunSucceeded')[0]['data']
+            expected_counts = {'steps': 2, 'model_requests': 1, 'tool_calls': 0}
+            if paths != ['sum.calculate', 'sum.validate'] or budget_counts != expected_counts:
+                raise LiveCheckError('subgraph_execution', run_id)
+            return {**inspected, 'subgraph_node_paths': paths, 'budget_counts': budget_counts}
 
         started = monotonic()
         current.update(asyncio.run(async_case()))
@@ -108,7 +129,10 @@ def run_live(env_file, round_name):
 
         try:
             with patch('easy_agent._api._post', bounded_post):
-                outputs = graph.run([Info('Use the tool to calculate 2 + 3.')])
+                outputs = graph.run(
+                    [Info('Use the tool to calculate 2 + 3.')],
+                    max_model_requests=2, max_tool_calls=1,
+                )
         finally:
             current['http_adapter_calls'] = sent
         current.update(inspect_success(graph, outputs, ('5',), values['LLM_API_KEY'],
@@ -117,7 +141,11 @@ def run_live(env_file, round_name):
                        if event['event_type'].startswith('ToolCall')]
         if called != [(2, 3)] or tool_events != ['ToolCallStarted', 'ToolCallFinished']:
             raise LiveCheckError('internal_tool_execution', graph._last_run_id)
+        budget_counts = graph.logs(event_type='GraphRunSucceeded')[0]['data']
+        if (budget_counts['model_requests'], budget_counts['tool_calls']) != (2, 1):
+            raise LiveCheckError('internal_tool_budget_counts', graph._last_run_id)
         current.update(status='passed', tool_arguments=called, tool_events=tool_events,
+                       budget_counts=budget_counts,
                        duration_seconds=round(monotonic() - started, 3))
         report['status'] = 'passed'
     except Exception as error:

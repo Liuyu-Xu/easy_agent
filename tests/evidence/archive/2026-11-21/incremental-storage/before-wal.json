@@ -1,0 +1,147 @@
+{
+  "python": "3.10.20",
+  "sqlite": "3.53.4",
+  "ticket_samples": 25,
+  "wide_samples": 7,
+  "default": {
+    "shipping": {
+      "easy": {
+        "资料整理": 2.956,
+        "首轮运行": 7.495,
+        "流程合计": 10.508
+      },
+      "langgraph": {
+        "资料整理": 1.944,
+        "首轮运行": 6.725,
+        "流程合计": 8.836
+      }
+    },
+    "approved": {
+      "easy": {
+        "资料整理": 3.676,
+        "首轮运行": 10.185,
+        "审批续跑": 8.54,
+        "流程合计": 22.052,
+        "读取历史": 2.283,
+        "重放末步": 14.32,
+        "改稿分叉": 13.951
+      },
+      "langgraph": {
+        "资料整理": 2.192,
+        "首轮运行": 16.556,
+        "审批续跑": 3.507,
+        "流程合计": 22.27,
+        "读取历史": 0.849,
+        "重放末步": 2.862,
+        "改稿分叉": 2.289
+      }
+    },
+    "rejected": {
+      "easy": {
+        "资料整理": 6.596,
+        "首轮运行": 20.489,
+        "审批续跑": 17.598,
+        "流程合计": 45.303
+      },
+      "langgraph": {
+        "资料整理": 4.331,
+        "首轮运行": 33.758,
+        "审批续跑": 6.626,
+        "流程合计": 45.924
+      }
+    },
+    "langgraph_sqlite": {
+      "journal_mode": "wal",
+      "synchronous": 2
+    },
+    "easy_sqlite": {
+      "journal_mode": "wal",
+      "synchronous": 2
+    }
+  },
+  "session": {
+    "shipping": {
+      "easy": {
+        "资料整理": 5.469,
+        "首轮运行": 6.494,
+        "流程合计": 12.586
+      },
+      "langgraph": {
+        "资料整理": 3.236,
+        "首轮运行": 11.467,
+        "流程合计": 14.731
+      }
+    },
+    "approved": {
+      "easy": {
+        "资料整理": 3.8,
+        "首轮运行": 7.447,
+        "审批续跑": 5.18,
+        "流程合计": 16.451,
+        "读取历史": 0.179,
+        "重放末步": 7.616,
+        "改稿分叉": 6.295
+      },
+      "langgraph": {
+        "资料整理": 2.195,
+        "首轮运行": 19.398,
+        "审批续跑": 4.061,
+        "流程合计": 25.549,
+        "读取历史": 1.009,
+        "重放末步": 3.419,
+        "改稿分叉": 2.913
+      }
+    },
+    "rejected": {
+      "easy": {
+        "资料整理": 3.671,
+        "首轮运行": 6.729,
+        "审批续跑": 4.396,
+        "流程合计": 15.102
+      },
+      "langgraph": {
+        "资料整理": 2.304,
+        "首轮运行": 17.976,
+        "审批续跑": 3.964,
+        "流程合计": 24.104
+      }
+    },
+    "langgraph_sqlite": {
+      "journal_mode": "wal",
+      "synchronous": 2
+    },
+    "easy_sqlite": {
+      "journal_mode": "wal",
+      "synchronous": 2
+    }
+  },
+  "wide": {
+    "64": {
+      "run_ms": 50.543,
+      "fork_ms": 5.292,
+      "history_rows": 67,
+      "history_bytes": 690259,
+      "events_including_config_bytes": 299223,
+      "latest_history_reads": 67,
+      "commits": 3
+    },
+    "128": {
+      "run_ms": 117.241,
+      "fork_ms": 23.126,
+      "history_rows": 131,
+      "history_bytes": 2652694,
+      "events_including_config_bytes": 597790,
+      "latest_history_reads": 131,
+      "commits": 5
+    },
+    "256": {
+      "run_ms": 295.915,
+      "fork_ms": 38.187,
+      "history_rows": 259,
+      "history_bytes": 10405078,
+      "events_including_config_bytes": 1197139,
+      "latest_history_reads": 259,
+      "commits": 9
+    }
+  }
+}

@@ -12,7 +12,7 @@ import warnings
 
 from dotenv.parser import parse_stream
 
-from .errors import _safe_error, ConfigurationError
+from .errors import _safe_error, ConfigurationError, UnsupportedFeatureError
 
 if TYPE_CHECKING:
     from .node import Node
@@ -37,6 +37,8 @@ def _validate_config_value(name: str, value: Any) -> None:
         return
     if name in {"max_output_tokens", "input_token_budget", "max_parallelism", "max_attempts"}:
         _validate_int(name, value)
+        if name == "input_token_budget":
+            raise _safe_error(UnsupportedFeatureError, "input_token_budget 尚无输入计量规则，只接受 None")
     elif name in {"timeout", "temperature"}:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TypeError(f"{name} 必须是数值或 None")
@@ -72,6 +74,12 @@ DEFAULT_ENV_KEYS = {
     "model": "EASY_AGENT_MODEL",
     "base_url": "EASY_AGENT_BASE_URL",
     "api_key": "EASY_AGENT_API_KEY",
+}
+
+_ACCOUNT_DEFAULTS = {
+    "provider": None,
+    "model": "deepseek-v4-flash",
+    "base_url": "https://api.deepseek.com",
 }
 
 LLM_ENV_KEYS = {
@@ -149,8 +157,6 @@ def read_selected_env(path: Path | None, keys: set[str]) -> dict[str, str]:
                 f"env_file 包含重复键：{path}：{rendered}"
             )
 
-    except ConfigurationError:
-        raise
     except (OSError, UnicodeError):
         raise _safe_error(ConfigurationError, f"无法读取 env_file：{path}") from None
     return {binding.key: binding.value for binding in bindings
@@ -164,6 +170,8 @@ class ConfigSnapshot:
     secret_sources: Mapping[str, str]
     max_steps: int
     max_concurrency: int
+    max_model_requests: int | None = None
+    max_tool_calls: int | None = None
 
     def log_view(self) -> dict[str, object]:
         return {
@@ -174,6 +182,8 @@ class ConfigSnapshot:
             },
             "max_steps": self.max_steps,
             "max_concurrency": self.max_concurrency,
+            "max_model_requests": self.max_model_requests,
+            "max_tool_calls": self.max_tool_calls,
         }
 
 
@@ -220,14 +230,12 @@ class _ConfigResolver:
             values = self._read(self.env_file)
             selected = select_env_keys(values)
             account = {}
-            for key in ('provider', 'model', 'base_url'):
+            for key, fallback in _ACCOUNT_DEFAULTS.items():
                 value, source = resolve_key(
                     selected[key], explicit=self.defaults[key], env_file_values=values,
                 )
-                if value is None and key in ('model', 'base_url'):
-                    value = {'model': 'deepseek-v4-flash',
-                             'base_url': 'https://api.deepseek.com'}[key]
-                    source = 'library_default'
+                if value is None and fallback is not None:
+                    value, source = fallback, 'library_default'
                 account[key] = value
                 self.public_values[f'graph.{key}'] = value
                 self.public_values[f'graph.{key}_source'] = source
@@ -235,84 +243,55 @@ class _ConfigResolver:
             self.legacy = account, values, reference
         return self.legacy
 
-    def resolve(self, node: Node, *, resolve_account: bool = True) -> dict[str, Any]:
+    def resolve(self, node: Node, *, resolve_account: bool) -> dict[str, Any]:
+        scoped = resolve_account and node.env_file is not None
+        reference = node.api_key_env
+        secret = secret_id = None
         if not resolve_account:
-            effective = {
-                key: getattr(node, key)
-                for key in ("provider", "model", "base_url")
-            }
-            if effective["provider"] is None:
-                effective["provider"] = self.defaults["provider"]
-            if effective["model"] is None:
-                effective["model"] = self.defaults["model"] or "deepseek-v4-flash"
-            if effective["base_url"] is None:
-                effective["base_url"] = self.defaults["base_url"] or "https://api.deepseek.com"
-            for key in ("provider", "model", "base_url"):
-                self.public_values[f"nodes.{node.name}.{key}"] = effective[key]
-                self.public_values[f"nodes.{node.name}.{key}_source"] = (
-                    "node" if getattr(node, key) is not None else "library_default"
-                )
-            for key in ("temperature", "max_output_tokens", "input_token_budget",
-                        "timeout", "max_attempts"):
-                local = getattr(node, key)
-                effective[key] = local if local is not None else self.defaults[key]
-                self.public_values[f"nodes.{node.name}.{key}"] = effective[key]
-            if effective["input_token_budget"] is not None:
-                self.public_values[
-                    f"nodes.{node.name}.input_token_budget_status"
-                ] = "accepted_not_applied"
-            effective.update(
-                api_key_env=node.api_key_env,
-                _secret_id=None,
-                prompt=node.prompt,
-                role=node.role,
-            )
-            return effective
-        scoped = node.env_file is not None
-        if scoped:
+            account = _ACCOUNT_DEFAULTS
+            sources = dict.fromkeys(account, "library_default")
+        elif scoped:
             values = self._read(node.env_file)
             selected = select_env_keys(values, include_environment=False)
-            account = {key: values.get(selected[key]) for key in ('provider', 'model', 'base_url')}
-            reference = node.api_key_env or selected['api_key']
+            account = {key: values.get(selected[key]) for key in _ACCOUNT_DEFAULTS}
+            sources = {key: 'env_file' if selected[key] in values else 'missing' for key in account}
+            reference = reference or selected['api_key']
             secret = values.get(reference)
-            source = 'env_file' if reference in values else 'missing'
+            secret_source = 'env_file' if reference in values else 'missing'
             secret_id = f'{node.id}:{reference}'
         else:
             account, values, default_reference = self._legacy_account()
-            reference = node.api_key_env or default_reference
-            secret, source = (resolve_key(reference, explicit=None, env_file_values=values)
-                              if reference else (None, 'missing'))
+            sources = dict.fromkeys(account, 'graph')
+            reference = reference or default_reference
+            if reference:
+                secret, secret_source = resolve_key(reference, explicit=None, env_file_values=values)
             secret_id = reference
         effective = {}
-        for key in ('provider', 'model', 'base_url'):
+        prefix = f'nodes.{node.name}.'
+        for key, default in account.items():
             local = getattr(node, key)
-            effective[key] = local if local is not None else account[key]
-            self.public_values[f'nodes.{node.name}.{key}'] = effective[key]
-            self.public_values[f'nodes.{node.name}.{key}_source'] = (
-                'node' if local is not None else (
-                    ('env_file' if selected[key] in values else 'missing') if scoped else 'graph'
-                )
-            )
+            effective[key] = local if local is not None else default
+            self.public_values[prefix + key] = effective[key]
+            self.public_values[f'{prefix}{key}_source'] = 'node' if local is not None else sources[key]
         if scoped:
             if any(not isinstance(effective[key], str) or not effective[key].strip()
                    for key in ('model', 'base_url')) or not secret:
                 raise _safe_error(ConfigurationError, '节点 env_file 账户必须提供 model、base_url 和所选密钥')
-            self.public_values[f'nodes.{node.name}.env_file'] = str(node.env_file)
+            self.public_values[prefix + 'env_file'] = str(node.env_file)
         for key in ('temperature', 'max_output_tokens', 'input_token_budget', 'timeout', 'max_attempts'):
             local = getattr(node, key)
             effective[key] = local if local is not None else self.defaults[key]
-            self.public_values[f'nodes.{node.name}.{key}'] = effective[key]
-        if effective['input_token_budget'] is not None:
-            self.public_values[f'nodes.{node.name}.input_token_budget_status'] = 'accepted_not_applied'
-        if reference:
-            self.secret_sources[secret_id] = source
+            self.public_values[prefix + key] = effective[key]
+        if secret_id:
+            self.secret_sources[secret_id] = secret_source
         if secret is not None:
             self.secret_values[secret_id] = secret
         effective.update(api_key_env=reference, _secret_id=secret_id,
                          prompt=node.prompt, role=node.role)
-        try:
-            for key, value in effective.items():
-                _validate_config_value(key, value)
-        except (TypeError, ValueError):
-            raise _safe_error(ConfigurationError, f"节点配置 {key} 的类型或数值无效") from None
+        if resolve_account:
+            try:
+                for key, value in effective.items():
+                    _validate_config_value(key, value)
+            except (TypeError, ValueError):
+                raise _safe_error(ConfigurationError, f"节点配置 {key} 的类型或数值无效") from None
         return effective

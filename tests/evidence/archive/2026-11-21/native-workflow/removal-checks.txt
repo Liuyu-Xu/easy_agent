@@ -1,0 +1,6 @@
+Removed class and subpackage import are absent.
+Native Graph approval checkpoints resumed in both directions with matching budgets and audit logs.
+Retired workflow checkpoint was rejected without applying a decision.
+Before 20 files, 5619 lines
+After 19 files, 5386 lines
+Offline wheel built successfully with native Graph and Node and without the removed declaration file.

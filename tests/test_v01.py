@@ -11,7 +11,6 @@ from unittest.mock import patch
 from easy_agent import (
     ConfigurationError,
     Graph,
-    GraphValidationError,
     Info,
     InfoError,
     Node,
@@ -80,6 +79,10 @@ class V01Tests(unittest.TestCase):
         self.assertEqual(info.data["items"], (1, 2))
         with self.assertRaises(TypeError):
             info.data["name"] = "changed"  # type: ignore[index]
+        with self.assertRaises(TypeError):
+            info.data._lookup["name"] = "changed"
+        with self.assertRaises(AttributeError):
+            info.data._lookup = {"name": "changed"}
         with self.assertRaises(InfoError):
             _ = info.text
         self.assertEqual(Info("hello").text, "hello")

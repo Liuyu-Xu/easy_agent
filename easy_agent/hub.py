@@ -7,6 +7,7 @@ import json
 
 from .errors import _safe_error, GraphValidationError, NodeExecutionError
 from .node import Node
+from ._definition import DEFINITION_LOCK
 from ._json import load_object
 
 
@@ -96,7 +97,9 @@ class HubNode(Node):
             raise ValueError("端口数量必须与 input_keys、rules 长度一致")
         if len(set(keys)) != len(keys) or any(key != key.strip() for key in keys):
             raise ValueError("input_keys 必须唯一且无首尾空白")
-        if {"prompt", "role", "input_schema", "output_schema"} & node_config.keys():
+        managed = {"task", "prompt", "role", "input_schema", "output_schema",
+                   "approval_permission", "approval_expires_in"}
+        if managed & node_config.keys():
             raise TypeError("Hub 的提示词和输入输出结构由框架管理")
         object.__setattr__(self, "_hub_contract", _HubContract(keys, descriptions))
         super().__init__(input_schema=dict, output_schema=dict, **node_config)
@@ -104,7 +107,8 @@ class HubNode(Node):
     def __setattr__(self, name, value):
         if (name in {"prompt", "role", "input_schema", "output_schema"}
                 and not getattr(self, "_initializing", True)):
-            self._ensure_mutable()
+            with DEFINITION_LOCK:
+                self._ensure_mutable()
             raise AttributeError("Hub 的提示词和输入输出结构由框架管理")
         super().__setattr__(name, value)
 

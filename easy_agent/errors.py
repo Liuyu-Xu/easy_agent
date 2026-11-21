@@ -41,8 +41,22 @@ class NodeTimeoutError(NodeExecutionError):
     """A node attempt exceeded its configured deadline."""
 
 
+class _AttemptDeadlineExpired(Exception):
+    """Internal signal for a deadline reached by the framework clock."""
+
+
 class ExecutionLimitError(EasyAgentError):
     pass
+
+
+class _LimitReached(ExecutionLimitError):
+    """Internal limit signal with safe diagnostic fields for the coordinator."""
+
+    def __init__(self, name: str, limit: int, used: int) -> None:
+        super().__init__(f"运行超过 {name}={limit}")
+        self.name = name
+        self.limit = limit
+        self.used = used
 
 
 class ConfigurationError(EasyAgentError):

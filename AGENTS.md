@@ -4,7 +4,7 @@ The user has authorized real API testing using the external file
 `D:/code/Python/agent/hello_agent/test.env`.
 
 After each round of project changes, run the deterministic tests and the live
-API regression through `tests/run_api_round.py`. Follow `v0.3-api-minimal.md`
+API regression through `tests/run_api_round.py`. Follow `tests/v0.3-api-minimal.md`
 and register the actual results. A failed live request is a failed check, not
 a skip. Do not run recurring or background calls.
 

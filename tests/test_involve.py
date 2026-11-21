@@ -13,7 +13,10 @@ from unittest.mock import patch
 
 import httpx
 
-from easy_agent import ConfigurationError, Graph, GraphValidationError, Info, Node, OwnershipError, UnsupportedFeatureError
+from easy_agent import (
+    ConfigurationError, Graph, GraphValidationError, Info, Node, OwnershipError,
+    RoutingError, UnsupportedFeatureError,
+)
 from easy_agent.config import read_selected_env
 
 
@@ -163,6 +166,48 @@ class AssemblyTests(Fixture, unittest.TestCase):
                 graph.involve = value
         self.assertIsNone(node.owner)
 
+    def test_branch_skip_cascades_and_other_parallel_input_is_joined(self):
+        class Mark(Node):
+            def __init__(self, value):
+                super().__init__()
+                self.value = value
+
+            async def process(self, info):
+                return Info(self.value)
+
+        choose, left, skipped, right, chosen, sibling, end = (
+            Echo(), Mark("left"), Mark("must not be used"), Mark("right"), Echo(), Mark("side"), Echo(),
+        )
+        graph = self.graph(execution="async", max_concurrency=2)
+        graph.involve(
+            nodes=[choose, left, skipped, right, chosen, sibling, end],
+            relations=[(left, chosen), (skipped, right), (right, chosen), (chosen, end), (sibling, end)],
+            start=[choose, sibling], end=[end],
+            routes={choose: {"field": "path", "cases": {"left": left, "right": skipped}, "default": left}},
+        )
+        for choice, expected, excluded in (("fallback", "left", skipped), ("right", "right", left)):
+            with self.subTest(choice=choice):
+                result = graph.run([Info({"path": choice}), Info("original")])[0]
+                self.assertEqual(dict(result.data), {chosen.name: expected, sibling.name: "side"})
+                attempts = graph.logs(run_id=result.run_id, category="node", event_type="NodeAttemptStarted")
+                self.assertNotIn(excluded.id, {event["node_id"] for event in attempts})
+                skipped_edges = graph.logs(run_id=result.run_id, event_type="BranchSkipped")
+                self.assertIn(excluded.id, {event["node_id"] for event in skipped_edges})
+                self.assertEqual(len(result.parent_ids), 1)
+
+    def test_missing_case_fails_without_running_either_branch(self):
+        entry, left, right, end = Echo(), Echo(), Echo(), Echo()
+        graph = self.graph()
+        graph.involve(
+            nodes=[entry, left, right, end], relations=[(left, end), (right, end)],
+            start=[entry], end=[end],
+            routes={entry: {"field": "path", "cases": {"left": left, "right": right}}},
+        )
+        with self.assertRaises(RoutingError) as error:
+            graph.run([Info({"path": "unknown"})])
+        attempts = graph.logs(run_id=error.exception.run_id, category="node", event_type="NodeAttemptStarted")
+        self.assertEqual([event["node_id"] for event in attempts], [entry.id])
+
 
 class AccountTests(Fixture, unittest.TestCase):
     def test_distinct_files_same_secret_name_and_independent_request_parameters(self):
@@ -269,19 +314,16 @@ class AccountTests(Fixture, unittest.TestCase):
             node.env_file = self.root / 'missing.env'
         self.assertEqual(node.env_file, path.resolve())
 
-    def test_failed_config_edit_restores_node_file_and_retains_input_budget_limitation(self):
+    def test_failed_config_edit_restores_node_file(self):
         original, invalid = self.account(), self.root / 'invalid.env'
         invalid.write_text('LLM_MODEL_ID=incomplete\n', encoding='utf-8')
-        node, graph = Echo(env_file=original, input_token_budget=10), self.graph()
+        node, graph = Echo(env_file=original), self.graph()
         graph.involve(nodes=[node], relations=[], start=[node], end=[node])
         with self.assertRaises(ConfigurationError):
             with graph.edit():
                 node.env_file = invalid
         self.assertEqual(node.env_file, original.resolve())
-        graph.run([Info('ok')])
-        started = graph.logs(event_type='GraphRunStarted')[0]
-        self.assertEqual(started['data']['config']['public_values'][
-            f'nodes.{node.name}.input_token_budget_status'], 'accepted_not_applied')
+        self.assertEqual(graph.run([Info('ok')])[0].text, 'ok')
     def test_snapshot_does_not_change_mid_run_but_next_run_rereads(self):
         path = self.account()
         a, b = Node(env_file=path), Node(env_file=path)

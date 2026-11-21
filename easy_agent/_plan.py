@@ -7,21 +7,39 @@ them.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 import inspect
 from types import UnionType
-from typing import Any, Mapping, Union, get_args, get_origin, get_type_hints
+from typing import Any, Mapping, NamedTuple, Union, get_args, get_origin, get_type_hints
 
 from .config import ConfigSnapshot
 from .errors import _safe_error, GraphValidationError, UnsupportedFeatureError
 from .hub import _HubContract
-from .node import _ReceiveRule, _RouteRule
+from .node import _ApprovalSpec, _ReceiveRule, _RouteRule
 
 
 _JSON_TYPES: dict[Any, str] = {
     str: "string", int: "integer", float: "number", bool: "boolean",
     dict: "object", list: "array",
 }
+
+
+def _topological_order(successors):
+    remaining = dict.fromkeys(successors, 0)
+    for targets in successors.values():
+        for target in targets:
+            remaining[target] += 1
+    ready = deque(node for node, count in remaining.items() if count == 0)
+    ordered = []
+    while ready:
+        node = ready.popleft()
+        ordered.append(node)
+        for target in successors[node]:
+            remaining[target] -= 1
+            if remaining[target] == 0:
+                ready.append(target)
+    return ordered
 
 
 @dataclass(frozen=True)
@@ -32,12 +50,10 @@ class _EndRef:
 @dataclass(frozen=True)
 class _ToolDescriptor:
     name: str
-    required_permissions: frozenset[str]
-    side_effect: bool
-    callable: Any = field(default=None, compare=False)
-    kind: str = "function"
-    spec: Any = field(default=None, compare=False)
+    callable: Any = field(compare=False)
+    spec: dict[str, Any] = field(compare=False)
     parameters: tuple[_ToolParameter, ...] = ()
+    kind: str = "function"
     input_schema: type | None = None
     output_schema: type | None = None
 
@@ -129,10 +145,13 @@ class _Edge:
 class _JoinPlan:
     sources: tuple[tuple[str, str], ...]
     automatic: bool
+    source_tokens: frozenset[str] = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "source_tokens", frozenset(source for source, _ in self.sources))
 
 
-@dataclass(frozen=True)
-class _NodePlan:
+class _NodePlan(NamedTuple):
     node_id: str
     name: str
     outgoing: tuple[str, ...]
@@ -144,17 +163,33 @@ class _NodePlan:
     max_parallelism: int | None
     process: Any
     tools: tuple[_ToolDescriptor, ...]
-    tool: _ToolDescriptor | None
+    is_tool: bool
     deliveries: tuple[_Edge, ...]
     hub_contract: _HubContract | None
     join: _JoinPlan | None = None
+    approval: _ApprovalSpec | None = None
+    async_process: bool = False
+    replay_safe: bool = False
+
+    @property
+    def targets(self) -> tuple[str | None, ...]:
+        return self.outgoing if self.route_rule is None else self.route_rule.targets
 
 
 @dataclass(frozen=True)
 class _Plan:
-    topology_hash: str
     nodes: Mapping[str, _NodePlan]
-    names_by_id: Mapping[str, str]
     start_ids: tuple[str, ...]
     end_ids: tuple[str, ...] | None
     config: ConfigSnapshot
+    conditional: bool = False
+    priority: Mapping[str, int] | None = None
+
+
+@dataclass(frozen=True)
+class _Topology:
+    nodes: Mapping[str, _NodePlan]
+    start_ids: tuple[str, ...]
+    conditional: bool
+    has_cycle: bool
+    priority: Mapping[str, int] | None

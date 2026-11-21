@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import json
 from time import perf_counter
-from typing import Any, Mapping
+from typing import Any, Awaitable, Callable, Mapping
 from urllib.parse import urlsplit
 
 import httpx
 
 from .errors import (
+    _AttemptDeadlineExpired,
     _safe_error,
+    _LimitReached,
     ConfigurationError,
-    ExecutionLimitError,
     NodeExecutionError,
     UnsupportedFeatureError,
 )
@@ -32,20 +33,18 @@ class ModelAttempt:
     attempt: int
     config: Mapping[str, Any]
     api_key: str | None = field(repr=False)
-    deadline: float | None
+    deadline: float
     output_schema: type | None
     event_store: Any = field(repr=False)
     task: asyncio.Task = field(repr=False)
+    consume_model_request: Callable[[Callable[[], None]], Awaitable[None]] = field(repr=False)
+    clients: _ModelClients = field(repr=False)
     hub_contract: _HubContract | None = None
     tool_runner: Any = field(default=None, repr=False)
     tool_specs: Any = field(default=None, repr=False)
 
 
 _ATTEMPT: ContextVar[ModelAttempt | None] = ContextVar("easy_agent_model_attempt", default=None)
-
-
-class ModelDeadlineExpired(Exception):
-    """Private signal for a deadline verified against the framework clock."""
 
 
 @contextmanager
@@ -84,14 +83,14 @@ def validate_model_config(
     api_key: str | None,
     require_secret: bool,
     hub_contract: _HubContract | None = None,
-) -> None:
+) -> str:
     if config.get("provider") not in {None, "deepseek"}:
         raise _safe_error(UnsupportedFeatureError, "最小内置适配器仅支持 provider='deepseek'")
     if output_schema not in {None, str} and not (hub_contract is not None and output_schema is dict):
         raise _safe_error(UnsupportedFeatureError, "内置适配器仅支持字符串输出和固定 Hub 输出契约")
     if not isinstance(config.get("model"), str) or not config["model"].strip():
         raise _safe_error(ConfigurationError, "内置模型节点缺少有效 model")
-    endpoint_url(config.get("base_url"))
+    url = endpoint_url(config.get("base_url"))
     temperature = config.get("temperature")
     if not 0 <= temperature <= 2:
         raise _safe_error(ConfigurationError, "内置模型 temperature 必须是 0 到 2 的有限数值")
@@ -100,6 +99,7 @@ def validate_model_config(
         or api_key != api_key.strip() or "\r" in api_key or "\n" in api_key
     ):
         raise _safe_error(ConfigurationError, "内置模型节点缺少有效 API 密钥，请检查 api_key_env 和 env_file")
+    return url
 
 
 def _client() -> httpx.AsyncClient:
@@ -107,6 +107,26 @@ def _client() -> httpx.AsyncClient:
         transport=httpx.AsyncHTTPTransport(retries=0),
         follow_redirects=False,
     )
+
+
+class _ModelClients:
+    def __init__(self):
+        self._clients = {}
+        self._stack = AsyncExitStack()
+        self._lock = asyncio.Lock()
+
+    async def get(self, key):
+        async with self._lock:
+            client = self._clients.get(key)
+            if client is None:
+                client = await self._stack.enter_async_context(_client())
+                self._clients[key] = client
+            return client
+
+    async def close(self):
+        async with self._lock:
+            await self._stack.aclose()
+            self._clients.clear()
 
 
 def _event(context: ModelAttempt, event_type: str, data: dict[str, Any]) -> None:
@@ -173,7 +193,11 @@ def _tool_calls(message: Mapping[str, Any]) -> list[dict[str, Any]]:
         call_id = item.get("id")
         if not isinstance(call_id, str) or not call_id:
             call_id = f"call_{index}"
-        calls.append({"id": call_id, "name": name, "arguments": arguments})
+        calls.append({
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        })
     return calls
 
 
@@ -191,45 +215,38 @@ def _parse_payload(payload: Any, maximum: int) -> dict[str, Any]:
     reported = payload.get("model")
     calls = _tool_calls(message)
     finish_reason = choice.get("finish_reason")
-    safe_model = reported if isinstance(reported, str) and reported else None
+    content = message.get("content")
     if calls:
         if finish_reason != "tool_calls":
             raise _failure("模型未正常完成工具请求，拒绝执行截断或中止调用")
-        content = message.get("content")
-        return {
-            "kind": "tools",
-            "calls": calls,
-            "content": content if isinstance(content, str) else "",
-            "usage": usage,
-            "reported_model": safe_model,
-            "finish_reason": finish_reason,
-        }
-    if finish_reason != "stop":
+        content = content if isinstance(content, str) else ""
+    elif finish_reason != "stop":
         raise _failure("模型未正常完成文本输出，拒绝发布截断或中止结果")
-    content = message.get("content")
-    if not isinstance(content, str) or not content.strip():
+    elif not isinstance(content, str) or not content.strip():
         raise _failure("模型响应缺少有效文本正文")
     return {
-        "kind": "final",
-        "calls": [],
+        "calls": calls,
         "content": content,
         "usage": usage,
-        "reported_model": safe_model,
+        "reported_model": reported if isinstance(reported, str) and reported else None,
         "finish_reason": finish_reason,
     }
 
 
-async def _post(context: ModelAttempt, body: dict[str, Any], remaining: float | None):
+async def _post(context: ModelAttempt, url: str, body: dict[str, Any]):
     try:
-        async with _client() as client:
-            return await client.post(
-                endpoint_url(context.config["base_url"]), json=body,
-                headers={"Authorization": "Bearer " + context.api_key},
-                timeout=remaining,
-            )
+        client = await context.clients.get((context.config.get("_secret_id"), url))
+        remaining = context.deadline - perf_counter()
+        if remaining <= 0:
+            raise _AttemptDeadlineExpired()
+        return await client.post(
+            url, json=body,
+            headers={"Authorization": "Bearer " + context.api_key},
+            timeout=remaining,
+        )
     except httpx.TimeoutException:
-        if context.deadline is not None and perf_counter() >= context.deadline:
-            raise ModelDeadlineExpired() from None
+        if perf_counter() >= context.deadline:
+            raise _AttemptDeadlineExpired() from None
         raise _failure("模型 HTTP 阶段超时", retryable=True) from None
     except httpx.HTTPError:
         raise _failure("模型 HTTP 传输失败", retryable=True) from None
@@ -240,11 +257,13 @@ async def call_model(info: Info, node_id: str) -> Info:
     if context is None or context.node_id != node_id or context.task is not asyncio.current_task():
         raise _safe_error(UnsupportedFeatureError, "内置 Node.process 必须由 Graph 的当前尝试调用")
     config = context.config
-    validate_model_config(
-        config, output_schema=context.output_schema,
-        api_key=context.api_key, require_secret=True,
-        hub_contract=context.hub_contract,
-    )
+    url = config.get("_model_url")
+    if url is None:  # A custom process can delegate to Node.process.
+        url = validate_model_config(
+            config, output_schema=context.output_schema,
+            api_key=context.api_key, require_secret=True,
+            hub_contract=context.hub_contract,
+        )
     system = "\n\n".join(config[name] for name in ("role", "prompt") if config.get(name))
     messages: list[dict[str, Any]] = []
     if system:
@@ -258,12 +277,9 @@ async def call_model(info: Info, node_id: str) -> Info:
     while True:
         rounds += 1
         if rounds > _MAX_TOOL_ROUNDS:
-            raise _safe_error(ExecutionLimitError, "内部工具轮次超过框架安全上限")
-        remaining = None if context.deadline is None else context.deadline - perf_counter()
-        if remaining is not None and remaining <= 0:
-            raise ModelDeadlineExpired()
-        if budget <= 0:
-            raise _failure("本次尝试的输出预算已耗尽")
+            raise _LimitReached("max_tool_rounds", _MAX_TOOL_ROUNDS, rounds - 1)
+        if perf_counter() >= context.deadline:
+            raise _AttemptDeadlineExpired()
         body = {
             "model": config["model"], "messages": messages,
             "temperature": config["temperature"],
@@ -271,12 +287,15 @@ async def call_model(info: Info, node_id: str) -> Info:
             "stream": False, "thinking": {"type": "disabled"},
         }
         if context.tool_specs:
-            body["tools"] = list(context.tool_specs)
-        _event(context, "ModelRequestStarted", {
-            "requested_model": config["model"], "thinking": "disabled",
-            "stream": False, "max_output_tokens": budget, "round": rounds,
-        })
-        response = await _post(context, body, remaining)
+            body["tools"] = context.tool_specs
+        def mark_request_started():
+            _event(context, "ModelRequestStarted", {
+                "requested_model": config["model"], "thinking": "disabled",
+                "stream": False, "max_output_tokens": budget, "round": rounds,
+            })
+
+        await context.consume_model_request(mark_request_started)
+        response = await _post(context, url, body)
         if response.status_code != 200:
             retryable = (
                 response.status_code in _RETRYABLE_HTTP_STATUS
@@ -287,7 +306,7 @@ async def call_model(info: Info, node_id: str) -> Info:
             ) from None
         try:
             payload = response.json()
-        except (ValueError, UnicodeError):
+        except ValueError:
             raise _failure("模型响应不是合法 JSON") from None
         parsed = _parse_payload(payload, budget)
         completion = (parsed["usage"] or {}).get("completion_tokens")
@@ -300,7 +319,8 @@ async def call_model(info: Info, node_id: str) -> Info:
             "usage": parsed["usage"],
             "round": rounds,
         })
-        if parsed["kind"] == "final":
+        calls = parsed["calls"]
+        if not calls:
             return Info(
                 parsed["content"] if context.hub_contract is None
                 else context.hub_contract.parse(parsed["content"])
@@ -312,18 +332,14 @@ async def call_model(info: Info, node_id: str) -> Info:
         if budget <= 0:
             raise _failure("本次尝试的输出预算已耗尽，拒绝执行无法续轮的工具调用")
         _event(context, "ModelToolRound", {
-            "round": rounds, "tool_count": len(parsed["calls"]),
+            "round": rounds, "tool_count": len(calls),
         })
         messages.append({
             "role": "assistant",
             "content": parsed["content"],
-            "tool_calls": [
-                {"id": call["id"], "type": "function",
-                 "function": {"name": call["name"], "arguments": call["arguments"]}}
-                for call in parsed["calls"]
-            ],
+            "tool_calls": calls,
         })
-        for call in parsed["calls"]:
+        for call in calls:
             tool_content = await context.tool_runner(call)
             messages.append({
                 "role": "tool", "tool_call_id": call["id"], "content": tool_content,

@@ -98,9 +98,15 @@ class LiveEvidenceTests(unittest.TestCase):
         self.assertTrue(report['cases'][4]['shared_join_info_verified'])
         self.assertEqual(report['cases'][4]['unique_join_info_count'], 1)
         self.assertTrue(report['cases'][5]['hub_port_mapping_verified'])
+        self.assertEqual(report['cases'][6]['subgraph_node_paths'],
+                         ['sum.calculate', 'sum.validate'])
+        self.assertEqual(report['cases'][6]['budget_counts'],
+                         {'steps': 2, 'model_requests': 1, 'tool_calls': 0})
         self.assertIn('test/test1_5.py', report['source_sha256'])
         self.assertIn('tests/api_support.py', report['source_sha256'])
         self.assertEqual(report['cases'][-1]['tool_arguments'], [(2, 3)])
+        self.assertEqual(report['cases'][-1]['budget_counts'],
+                         {'steps': 1, 'model_requests': 2, 'tool_calls': 1})
         self.assertEqual([record['finish_reason'] for record in report['cases'][-1]['models']],
                          ['tool_calls', 'stop'])
         self.assertEqual([record['round'] for record in report['cases'][-1]['models']], [1, 2])
@@ -113,13 +119,13 @@ class LiveEvidenceTests(unittest.TestCase):
         self.assertEqual(report['cases'][-1]['request_count'], 1)
         self.assertTrue(all(case['status'] == 'passed' for case in report['cases'][:-1]))
 
-    def test_live_tool_has_hard_two_call_http_limit(self):
+    def test_live_tool_rejects_repeated_execution_within_the_two_request_limit(self):
         report, requests = self.execute(repeat_tool=True)
         self.assertEqual(report['status'], 'failed')
         self.assertEqual(len(requests), 21)
         self.assertEqual(report['cases'][-1]['http_adapter_calls'], 2)
-        self.assertTrue(report['cases'][-1]['http_call_limit_reached'])
-        self.assertEqual(report['cases'][-1]['models'][-1]['round'], 3)
+        self.assertEqual(report['cases'][-1]['error_type'], 'ExecutionLimitError')
+        self.assertEqual(report['cases'][-1]['models'][-1]['round'], 2)
 
     def test_chain_upstream_failure_keeps_previous_case_and_stops_downstream(self):
         report, requests = self.execute(fail_index=1)

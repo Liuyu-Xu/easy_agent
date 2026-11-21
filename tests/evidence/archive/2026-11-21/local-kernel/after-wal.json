@@ -1,0 +1,213 @@
+{
+  "sqlite": "3.53.4",
+  "samples": 25,
+  "default": {
+    "easy_journal_mode": "wal",
+    "workflows": {
+      "shipping": {
+        "easy": {
+          "资料整理": 6.342,
+          "首轮运行": 35.069,
+          "流程合计": 41.821,
+          "main_commits": 5,
+          "main_head_updates": 4,
+          "all_commits": 5
+        },
+        "langgraph": {
+          "资料整理": 3.941,
+          "首轮运行": 13.686,
+          "流程合计": 17.641,
+          "main_commits": 9,
+          "main_head_updates": 0,
+          "all_commits": 9
+        }
+      },
+      "approved": {
+        "easy": {
+          "资料整理": 5.973,
+          "首轮运行": 31.084,
+          "审批续跑": 17.565,
+          "流程合计": 54.183,
+          "main_commits": 7,
+          "main_head_updates": 6,
+          "读取历史": 4.709,
+          "重放末步": 28.685,
+          "改稿分叉": 25.759,
+          "all_commits": 12
+        },
+        "langgraph": {
+          "资料整理": 3.232,
+          "首轮运行": 27.552,
+          "审批续跑": 6.07,
+          "流程合计": 37.216,
+          "main_commits": 24,
+          "main_head_updates": 0,
+          "读取历史": 1.507,
+          "重放末步": 4.723,
+          "改稿分叉": 4.425,
+          "all_commits": 29
+        }
+      },
+      "rejected": {
+        "easy": {
+          "资料整理": 5.561,
+          "首轮运行": 30.411,
+          "审批续跑": 16.978,
+          "流程合计": 53.046,
+          "main_commits": 7,
+          "main_head_updates": 6,
+          "all_commits": 7
+        },
+        "langgraph": {
+          "资料整理": 3.064,
+          "首轮运行": 26.077,
+          "审批续跑": 5.849,
+          "流程合计": 35.1,
+          "main_commits": 24,
+          "main_head_updates": 0,
+          "all_commits": 24
+        }
+      }
+    }
+  },
+  "replay_safe": {
+    "easy_journal_mode": "wal",
+    "workflows": {
+      "shipping": {
+        "easy": {
+          "资料整理": 6.232,
+          "首轮运行": 28.602,
+          "流程合计": 34.796,
+          "main_commits": 2,
+          "main_head_updates": 1,
+          "all_commits": 2
+        },
+        "langgraph": {
+          "资料整理": 3.463,
+          "首轮运行": 11.959,
+          "流程合计": 15.438,
+          "main_commits": 9,
+          "main_head_updates": 0,
+          "all_commits": 9
+        }
+      },
+      "approved": {
+        "easy": {
+          "资料整理": 5.803,
+          "首轮运行": 29.443,
+          "审批续跑": 16.614,
+          "流程合计": 52.232,
+          "main_commits": 4,
+          "main_head_updates": 3,
+          "读取历史": 4.825,
+          "重放末步": 28.089,
+          "改稿分叉": 25.813,
+          "all_commits": 8
+        },
+        "langgraph": {
+          "资料整理": 3.36,
+          "首轮运行": 27.206,
+          "审批续跑": 6.428,
+          "流程合计": 37.13,
+          "main_commits": 24,
+          "main_head_updates": 0,
+          "读取历史": 1.557,
+          "重放末步": 4.562,
+          "改稿分叉": 4.468,
+          "all_commits": 29
+        }
+      },
+      "rejected": {
+        "easy": {
+          "资料整理": 6.784,
+          "首轮运行": 35.027,
+          "审批续跑": 19.945,
+          "流程合计": 61.483,
+          "main_commits": 4,
+          "main_head_updates": 3,
+          "all_commits": 4
+        },
+        "langgraph": {
+          "资料整理": 4.016,
+          "首轮运行": 31.135,
+          "审批续跑": 6.957,
+          "流程合计": 42.071,
+          "main_commits": 24,
+          "main_head_updates": 0,
+          "all_commits": 24
+        }
+      }
+    }
+  },
+  "direct_replay_safe": {
+    "easy_journal_mode": "wal",
+    "workflows": {
+      "shipping": {
+        "easy": {
+          "资料整理": 6.146,
+          "首轮运行": 15.917,
+          "流程合计": 22.226,
+          "main_commits": 1,
+          "main_head_updates": 0,
+          "all_commits": 1
+        },
+        "langgraph": {
+          "资料整理": 3.554,
+          "首轮运行": 12.446,
+          "流程合计": 16.022,
+          "main_commits": 9,
+          "main_head_updates": 0,
+          "all_commits": 9
+        }
+      },
+      "approved": {
+        "easy": {
+          "资料整理": 5.891,
+          "首轮运行": 19.648,
+          "审批续跑": 16.105,
+          "流程合计": 41.028,
+          "main_commits": 3,
+          "main_head_updates": 2,
+          "读取历史": 4.628,
+          "重放末步": 27.247,
+          "改稿分叉": 24.978,
+          "all_commits": 7
+        },
+        "langgraph": {
+          "资料整理": 3.197,
+          "首轮运行": 26.985,
+          "审批续跑": 6.038,
+          "流程合计": 36.146,
+          "main_commits": 24,
+          "main_head_updates": 0,
+          "读取历史": 1.479,
+          "重放末步": 4.786,
+          "改稿分叉": 4.234,
+          "all_commits": 29
+        }
+      },
+      "rejected": {
+        "easy": {
+          "资料整理": 5.579,
+          "首轮运行": 19.706,
+          "审批续跑": 15.709,
+          "流程合计": 40.936,
+          "main_commits": 3,
+          "main_head_updates": 2,
+          "all_commits": 3
+        },
+        "langgraph": {
+          "资料整理": 3.113,
+          "首轮运行": 25.76,
+          "审批续跑": 6.018,
+          "流程合计": 35.289,
+          "main_commits": 24,
+          "main_head_updates": 0,
+          "all_commits": 24
+        }
+      }
+    }
+  },
+  "easy_connection_journal": "wal",
+  "easy_connection_synchronous": 2
+}

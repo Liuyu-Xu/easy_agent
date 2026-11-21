@@ -13,7 +13,7 @@ import weakref
 from .errors import _safe_error, GraphValidationError, OwnershipError, UnsupportedFeatureError
 from .info import Info
 from .config import _resolve_attempts, _UNSET, _validate_config_value, normalize_env_file
-from ._definition import DEFINITION_LOCK, definition_locked, editor_identity
+from ._definition import DEFINITION_LOCK, definition_locked, definition_view, editor_identity
 
 if TYPE_CHECKING:
     from .graph import Graph, _EndRef
@@ -24,10 +24,21 @@ _DEFINITION_FIELDS = frozenset({
     "env_file", "model", "provider", "base_url", "prompt", "role", "temperature",
     "max_output_tokens", "input_token_budget", "tools", "input_schema",
     "output_schema", "timeout", "max_attempts", "retry", "max_parallelism",
-    "required_permissions", "api_key_env", "_node_id", "_name",
+    "required_permissions", "api_key_env", "replay_safe", "_node_id", "_name",
     "_owner_ref", "_owner_identity", "_outgoing", "_route_rule",
-    "_receive_rule", "tool_name", "description", "side_effect",
+    "_receive_rule", "_approval_spec", "tool_name", "description", "side_effect",
 })
+
+
+@dataclass(frozen=True)
+class _ApprovalSpec:
+    permission: str
+    expires_in: float | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.permission, str) or not self.permission.strip():
+            raise ValueError("approval_permission 必须是非空字符串")
+        _validate_config_value("timeout", self.expires_in)
 
 
 @dataclass(frozen=True)
@@ -37,11 +48,33 @@ class _RouteRule:
     expected_type: type
     default_target_id: str | None | object = _NO_DEFAULT
 
+    @property
+    def targets(self) -> tuple[str | None, ...]:
+        targets = tuple(target for _, target in self.cases)
+        if self.default_target_id is _NO_DEFAULT:
+            return targets
+        return (*targets, self.default_target_id)  # type: ignore[return-value]
+
 
 @dataclass(frozen=True)
 class _ReceiveRule:
     mode: str
     source_ids: tuple[str, ...]
+
+
+def _route_value_type(field: str, cases: Mapping[Any, Any]) -> type:
+    if not isinstance(field, str) or not field:
+        raise _safe_error(GraphValidationError, "route.field 必须是非空字符串")
+    if not cases:
+        raise _safe_error(GraphValidationError, "route.cases 不能为空")
+    expected_type = type(next(iter(cases)))
+    if expected_type not in {str, int, float, bool}:
+        raise _safe_error(GraphValidationError,
+            "当前版本 route.cases 的键只支持字符串、整数、浮点数和布尔值"
+        )
+    if any(type(key) is not expected_type for key in cases):
+        raise _safe_error(GraphValidationError, "当前版本 route.cases 的键必须具有同一精确类型")
+    return expected_type
 
 
 class Node:
@@ -54,6 +87,7 @@ class Node:
 
     def __init__(
         self,
+        task: str | None = None,
         *,
         env_file: str | os.PathLike[str] | None = None,
         model: str | None = None,
@@ -73,7 +107,27 @@ class Node:
         max_parallelism: int | None = None,
         required_permissions: set[str] | frozenset[str] | None = None,
         api_key_env: str | None = None,
+        approval_permission: str | None = None,
+        approval_expires_in: float | None = None,
+        replay_safe: bool = False,
     ) -> None:
+        if approval_expires_in is not None and approval_permission is None:
+            raise ValueError("approval_expires_in 须指定 approval_permission")
+        approval = None
+        if approval_permission is not None:
+            if (task is not None or prompt is not None or role is not None or tools
+                    or type(self).process is not Node.process):
+                raise ValueError("审批节点不能同时配置模型任务、工具或自定义 process")
+            approval = _ApprovalSpec(approval_permission, approval_expires_in)
+        if task is not None:
+            if not isinstance(task, str):
+                raise TypeError("task 必须是字符串")
+            if not task.strip():
+                raise ValueError("task 不能为空")
+            if prompt is not None:
+                raise ValueError("task 与 prompt 只能指定一个")
+            prompt = f"根据用户输入完成以下任务。\n\n{task}"
+
         object.__setattr__(self, "_initializing", True)
         object.__setattr__(self, "_definition_leases", 0)
         object.__setattr__(self, "_definition_editor", None)
@@ -87,15 +141,16 @@ class Node:
         self.temperature = temperature
         self.max_output_tokens = max_output_tokens
         self.input_token_budget = input_token_budget
-        self.tools = tools or ()
+        self.tools = tools
         self.input_schema = input_schema
         self.output_schema = output_schema
         self.timeout = timeout
         object.__setattr__(self, "retry", None if retry is _UNSET else retry)
         object.__setattr__(self, "max_attempts", resolved_attempts)
         self.max_parallelism = max_parallelism
-        self.required_permissions = frozenset(required_permissions or ())
+        self.required_permissions = required_permissions
         self.api_key_env = api_key_env
+        self.replay_safe = replay_safe
         self._node_id = uuid4().hex
         self._name: str | None = None
         self._owner_ref: weakref.ReferenceType[Graph] | None = None
@@ -103,6 +158,7 @@ class Node:
         self._outgoing: list[str] = []
         self._route_rule: _RouteRule | None = None
         self._receive_rule: _ReceiveRule | None = None
+        self._approval_spec = approval
         object.__setattr__(self, "_initializing", False)
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -125,6 +181,9 @@ class Node:
         if name in {"input_schema", "output_schema"}:
             if value is not None and not isinstance(value, type):
                 raise TypeError(f"{name} 只接受 Python 类型或 Pydantic v2 模型类")
+        elif name == "replay_safe":
+            if not isinstance(value, bool):
+                raise TypeError("replay_safe 必须是 bool")
         else:
             _validate_config_value(name, value)
         if name == "max_attempts":
@@ -160,7 +219,7 @@ class Node:
         for key in self._declaration_fields - state.keys():
             self.__dict__.pop(key, None)
         for key, value in state.items():
-            object.__setattr__(self, key, list(value) if key == "_outgoing" else value)
+            object.__setattr__(self, key, value)
 
     @property
     def id(self) -> str:
@@ -183,10 +242,9 @@ class Node:
             raise _safe_error(OwnershipError, "同一个 Node 实例只能以一个名称绑定到一个 Graph")
 
     def _bind(self, graph: "Graph", name: str) -> None:
-        self._check_binding(graph, name)
-        self._owner_identity = graph.id
-        self._owner_ref = weakref.ref(graph)
-        self._name = name
+        object.__setattr__(self, "_owner_identity", graph.id)
+        object.__setattr__(self, "_owner_ref", weakref.ref(graph))
+        object.__setattr__(self, "_name", name)
 
     def _require_owner(self) -> "Graph":
         owner = self.owner
@@ -199,7 +257,7 @@ class Node:
             raise _safe_error(GraphValidationError, "send_to 至少需要一个目标节点")
         self._set_downstreams(targets, append=True)
 
-    @definition_locked
+    @definition_view
     def downstreams(self) -> tuple[Mapping[str, Any], ...]:
         """Return an immutable snapshot of every declared downstream relation."""
 
@@ -263,18 +321,7 @@ class Node:
             raise _safe_error(GraphValidationError, "同一个节点不能同时声明 send_to 和 route")
         if self._route_rule is not None and not replace:
             raise _safe_error(GraphValidationError, "节点已经声明 route")
-        if not field or not isinstance(field, str):
-            raise _safe_error(GraphValidationError, "route.field 必须是非空字符串")
-        if not cases:
-            raise _safe_error(GraphValidationError, "route.cases 不能为空")
-        keys = list(cases.keys())
-        expected_type = type(keys[0])
-        if expected_type not in {str, int, float, bool}:
-            raise _safe_error(GraphValidationError,
-                "当前版本 route.cases 的键只支持字符串、整数、浮点数和布尔值"
-            )
-        if any(type(key) is not expected_type for key in keys):
-            raise _safe_error(GraphValidationError, "当前版本 route.cases 的键必须具有同一精确类型")
+        expected_type = _route_value_type(field, cases)
 
         normalized: list[tuple[Any, str | None]] = []
         for key, target in cases.items():
@@ -288,14 +335,10 @@ class Node:
             expected_type=expected_type,
             default_target_id=default_id,
         )
-        if replace and self._route_rule is not None:
-            old_targets = {target for _, target in self._route_rule.cases}
-            old_targets.add(self._route_rule.default_target_id)
-            new_targets = {target for _, target in current.cases}
-            new_targets.add(current.default_target_id)
-            for target in old_targets - new_targets - {_NO_DEFAULT, None}:
+        if self._route_rule is not None:
+            for target in set(self._route_rule.targets) - set(current.targets) - {None}:
                 owner._validate_edge_removal(self.id, target)
-        self._route_rule = current
+        object.__setattr__(self, "_route_rule", current)
 
     def set_route(
         self, *, field: str, cases: Mapping[Any, "Node | _EndRef"],
@@ -309,14 +352,10 @@ class Node:
         owner = self._require_owner()
         if self._route_rule is None:
             raise _safe_error(GraphValidationError, "节点没有 route 可清除")
-        for _, target_id in self._route_rule.cases:
+        for target_id in self._route_rule.targets:
             if target_id is not None:
                 owner._validate_edge_removal(self.id, target_id)
-        if self._route_rule.default_target_id not in {_NO_DEFAULT, None}:
-            owner._validate_edge_removal(
-                self.id, self._route_rule.default_target_id  # type: ignore[arg-type]
-            )
-        self._route_rule = None
+        object.__setattr__(self, "_route_rule", None)
 
     def receive(self, *, mode: str, sources: list["Node"] | tuple["Node", ...]) -> None:
         self._receive(mode=mode, sources=tuple(sources))
@@ -346,7 +385,7 @@ class Node:
             if source.id in ids:
                 raise _safe_error(GraphValidationError, "receive.sources 不能重复")
             ids.append(source.id)
-        self._receive_rule = _ReceiveRule(mode=mode, source_ids=tuple(ids))
+        object.__setattr__(self, "_receive_rule", _ReceiveRule(mode=mode, source_ids=tuple(ids)))
 
     def set_receive(
         self, *, mode: str, sources: list["Node"] | tuple["Node", ...]
@@ -358,7 +397,7 @@ class Node:
         self._ensure_mutable()
         if self._receive_rule is None:
             raise _safe_error(GraphValidationError, "节点没有 receive 可清除")
-        self._receive_rule = None
+        object.__setattr__(self, "_receive_rule", None)
 
     def _target_id(self, owner: "Graph", target: "Node | _EndRef | object") -> str | None:
         if owner._is_end(target):

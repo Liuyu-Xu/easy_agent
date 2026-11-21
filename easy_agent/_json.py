@@ -19,7 +19,7 @@ def load_object(text: str) -> dict:
             raise ValueError()
         return number
 
-    def reject_constant(value):
+    def reject_constant(_):
         raise ValueError()
 
     value = json.loads(text, object_pairs_hook=unique, parse_float=finite_float,

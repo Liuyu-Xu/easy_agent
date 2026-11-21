@@ -1,0 +1,16 @@
+D:\project\easy_agent\tests\test_v02.py:124: DeprecationWarning: retry �����ã�����ñ�ʾ�ܻ������� max_attempts
+  graph = Graph(execution="async", retry=0, timeout=1)
+======================================================================
+FAIL: test_process_exit_mid_attempt_keeps_usage_and_does_not_replay (test_durable_runs.DurableRunTests)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\project\easy_agent\tests\test_durable_runs.py", line 236, in test_process_exit_mid_attempt_keeps_usage_and_does_not_replay
+    self.stop_child_at(run_id, "in_flight")
+  File "D:\project\easy_agent\tests\test_durable_runs.py", line 172, in stop_child_at
+    self.fail("worker did not reach the requested checkpoint")
+AssertionError: worker did not reach the requested checkpoint
+
+----------------------------------------------------------------------
+Ran 312 tests in 345.684s
+
+FAILED (failures=1)

@@ -1,0 +1,4 @@
+2.10.0+cu128 NVIDIA GeForce RTX 5060 Laptop GPU
+cpu          16.81 ms  32 条查询，每条 5 个匹配
+cuda          8.07 ms  32 条查询，每条 5 个匹配
+cuda-graph    7.45 ms  32 条查询，每条 5 个匹配

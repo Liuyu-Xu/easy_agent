@@ -1,0 +1,909 @@
+{
+  "documentation": {
+    "python_blocks_executed": 15,
+    "stdout": [
+      "READY",
+      "WAITING_APPROVAL S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+      "('review',) S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+      "SUCCEEDED {'draft': 'S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。', 'decision': 'approved', 'ready_to_send': True}",
+      "{'draft': 'S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。', 'decision': 'approved', 'ready_to_send': True}",
+      "SUCCEEDED {'draft': 'S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。', 'decision': 'approved', 'ready_to_send': True}",
+      "{'draft': 'S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。', 'decision': 'approved', 'ready_to_send': True}",
+      "WAITING_APPROVAL 请先提供订单号，客服会查阅物流和退款记录。",
+      "请先提供订单号，客服会查阅物流和退款记录。"
+    ]
+  },
+  "example_stdout": [
+    "Easy Agent {'draft': 'S-1043 包裹已 3 天未更新。请提供订单号，我们会核对配送记录。', 'decision': 'auto', 'ready_to_send': True}",
+    "LangGraph {'draft': 'S-1043 包裹已 3 天未更新。请提供订单号，我们会核对配送记录。', 'decision': 'auto', 'ready_to_send': True}",
+    "Easy Agent WAITING_APPROVAL S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+    "Easy Agent replay {'draft': 'S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。', 'decision': 'approved', 'ready_to_send': True}",
+    "Easy Agent fork WAITING_APPROVAL 请先提供订单号，客服会查阅物流和退款记录。",
+    "Easy Agent {'draft': 'S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。', 'decision': 'approved', 'ready_to_send': True}",
+    "LangGraph ('review',) S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+    "LangGraph replay {'draft': 'S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。', 'decision': 'approved', 'ready_to_send': True}",
+    "LangGraph fork 请先提供订单号，客服会查阅物流和退款记录。",
+    "LangGraph {'draft': 'S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。', 'decision': 'approved', 'ready_to_send': True}",
+    "Easy Agent WAITING_APPROVAL S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+    "Easy Agent {'draft': 'S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。', 'decision': 'rejected', 'ready_to_send': False}",
+    "LangGraph ('review',) S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+    "LangGraph {'draft': 'S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。', 'decision': 'rejected', 'ready_to_send': False}"
+  ],
+  "shipping": {
+    "easy": {
+      "pid": 6680,
+      "initial_status": "READY",
+      "run_id": "844a31e03e2644e699173abe1687bf7b",
+      "status": "SUCCEEDED",
+      "budgets": {
+        "steps": 3,
+        "model_requests": 0,
+        "tool_calls": 0
+      },
+      "error": null,
+      "output": {
+        "draft": "S-1043 包裹已 3 天未更新。请提供订单号，我们会核对配送记录。",
+        "decision": "auto",
+        "ready_to_send": true
+      },
+      "approval": null,
+      "output_id": "87b38f3a5125403d87f6c0e41c33f8da",
+      "output_parent": {
+        "draft": "S-1043 包裹已 3 天未更新。请提供订单号，我们会核对配送记录。",
+        "decision": "auto",
+        "ready_to_send": true
+      },
+      "formatter_input": {
+        "input": "S-1043 包裹已 3 天未更新。请提供订单号，我们会核对配送记录。",
+        "decision": "auto"
+      },
+      "audit": [],
+      "checkpoint_paths": [
+        "node_1",
+        "node_2",
+        "node_5"
+      ],
+      "calls": [
+        "prepare",
+        "draft_shipping",
+        "format_reply"
+      ]
+    },
+    "langgraph": {
+      "pid": 53860,
+      "thread_id": "shipping",
+      "error": null,
+      "next": [],
+      "output": {
+        "draft": "S-1043 包裹已 3 天未更新。请提供订单号，我们会核对配送记录。",
+        "decision": "auto",
+        "ready_to_send": true
+      },
+      "interrupts": [],
+      "reviewer": null,
+      "calls": [
+        "prepare",
+        "draft_shipping",
+        "format_reply"
+      ]
+    }
+  },
+  "approved": {
+    "easy_pause": {
+      "pid": 52176,
+      "initial_status": "READY",
+      "run_id": "c385bba4711c410b9f6b4843e9a18d4f",
+      "status": "WAITING_APPROVAL",
+      "budgets": {
+        "steps": 3,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": null,
+      "output": null,
+      "approval": {
+        "id": "4134c39eb48c458b8c0e103ac51635a3",
+        "digest": "d1b1d859d65dec7c30df57852a3d074d4f9e32d2ff3c45cacf7df5f4ccc10ca1",
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "draft_parent": {
+          "prefix": "S-1042 包裹已 3 天未更新。",
+          "policy": "请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+        }
+      },
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_1",
+        "node_4",
+        "refund.node_1",
+        "refund.wording.draft"
+      ],
+      "calls": [
+        "prepare",
+        "read_policy",
+        "draft_refund"
+      ]
+    },
+    "langgraph_pause": {
+      "pid": 46808,
+      "thread_id": "refund",
+      "error": null,
+      "next": [
+        "review"
+      ],
+      "output": null,
+      "interrupts": [
+        {
+          "id": "22d734ad406e8c899a93e817b974a276",
+          "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+        }
+      ],
+      "reviewer": null,
+      "calls": [
+        "prepare",
+        "read_policy",
+        "draft_refund",
+        "wait_for_review"
+      ]
+    },
+    "easy_no_permission": {
+      "pid": 17828,
+      "submit_error": "PermissionDeniedError",
+      "run_id": "c385bba4711c410b9f6b4843e9a18d4f",
+      "status": "WAITING_APPROVAL",
+      "budgets": {
+        "steps": 3,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": null,
+      "output": null,
+      "approval": {
+        "id": "4134c39eb48c458b8c0e103ac51635a3",
+        "digest": "d1b1d859d65dec7c30df57852a3d074d4f9e32d2ff3c45cacf7df5f4ccc10ca1",
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "draft_parent": {
+          "prefix": "S-1042 包裹已 3 天未更新。",
+          "policy": "请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+        }
+      },
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_1",
+        "node_4",
+        "refund.node_1",
+        "refund.wording.draft"
+      ],
+      "calls": []
+    },
+    "easy_stale_digest": {
+      "pid": 21712,
+      "submit_error": "ResultError",
+      "run_id": "c385bba4711c410b9f6b4843e9a18d4f",
+      "status": "WAITING_APPROVAL",
+      "budgets": {
+        "steps": 3,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": null,
+      "output": null,
+      "approval": {
+        "id": "4134c39eb48c458b8c0e103ac51635a3",
+        "digest": "d1b1d859d65dec7c30df57852a3d074d4f9e32d2ff3c45cacf7df5f4ccc10ca1",
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "draft_parent": {
+          "prefix": "S-1042 包裹已 3 天未更新。",
+          "policy": "请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+        }
+      },
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_1",
+        "node_4",
+        "refund.node_1",
+        "refund.wording.draft"
+      ],
+      "calls": []
+    },
+    "easy_resume": {
+      "pid": 20048,
+      "run_id": "c385bba4711c410b9f6b4843e9a18d4f",
+      "status": "SUCCEEDED",
+      "budgets": {
+        "steps": 5,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": null,
+      "output": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "approval": null,
+      "output_id": "45070dfeac7a4b1c9767ca4830b84f41",
+      "output_parent": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "formatter_input": {
+        "decision": "approved",
+        "input": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+      },
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ],
+        [
+          "ApprovalResolved",
+          "tester"
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_1",
+        "node_4",
+        "node_5",
+        "refund.node_1",
+        "refund.wording.draft"
+      ],
+      "calls": [
+        "format_reply"
+      ]
+    },
+    "langgraph_resume": {
+      "pid": 11684,
+      "thread_id": "refund",
+      "error": null,
+      "next": [],
+      "output": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "interrupts": [],
+      "reviewer": "tester",
+      "calls": [
+        "wait_for_review",
+        "format_reply"
+      ]
+    },
+    "easy_duplicate_decision": {
+      "pid": 35280,
+      "run_id": "c385bba4711c410b9f6b4843e9a18d4f",
+      "status": "SUCCEEDED",
+      "budgets": {
+        "steps": 5,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": null,
+      "output": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "approval": null,
+      "output_id": "45070dfeac7a4b1c9767ca4830b84f41",
+      "output_parent": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "formatter_input": {
+        "decision": "approved",
+        "input": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+      },
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ],
+        [
+          "ApprovalResolved",
+          "tester"
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_1",
+        "node_4",
+        "node_5",
+        "refund.node_1",
+        "refund.wording.draft"
+      ],
+      "calls": []
+    },
+    "easy_fork": {
+      "pid": 15684,
+      "source_checkpoint": {
+        "id": 6,
+        "budgets": {
+          "steps": 3,
+          "model_requests": 0,
+          "tool_calls": 1
+        },
+        "next_nodes": [
+          "node_4"
+        ]
+      },
+      "source_status": "SUCCEEDED",
+      "source_output": [
+        {
+          "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+          "decision": "approved",
+          "ready_to_send": true
+        }
+      ],
+      "run_id": "ec133c09a0e14f0ba5c95aaeb47e6c03",
+      "status": "WAITING_APPROVAL",
+      "budgets": {
+        "steps": 3,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": null,
+      "output": null,
+      "approval": {
+        "id": "893251285b3d4899be612dc3e9ef3a51",
+        "digest": "f2c7a923a9df67edcbb94ad9cbad62be812e5cea1f9778e6fd42b0e98c07e57d",
+        "draft": "请先提供订单号，客服会查阅物流和退款记录。",
+        "draft_parent": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+      },
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_4"
+      ],
+      "fork_provenance": {
+        "source_run_id": "c385bba4711c410b9f6b4843e9a18d4f",
+        "source_checkpoint_id": 6,
+        "input_replaced": true
+      },
+      "calls": []
+    },
+    "langgraph_fork": {
+      "pid": 32960,
+      "thread_id": "refund",
+      "error": null,
+      "checkpoint_id": "1f1e558c-1f6b-653e-8002-da7ef37207f2",
+      "fork_checkpoint_id": "1f1e558c-72ac-6c84-8003-563afba6009b",
+      "original_config": {
+        "configurable": {
+          "thread_id": "refund",
+          "checkpoint_ns": "",
+          "checkpoint_id": "1f1e558c-4ff9-6b67-8004-94b422aaf2b4"
+        }
+      },
+      "next": [
+        "review"
+      ],
+      "output": null,
+      "interrupts": [
+        {
+          "id": "aa53480a81cfa70a0e45fb318988a5b8",
+          "draft": "请先提供订单号，客服会查阅物流和退款记录。"
+        }
+      ],
+      "reviewer": null,
+      "source_output": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "calls": [
+        "wait_for_review"
+      ]
+    },
+    "stale_fork_approval": {
+      "pid": 52336,
+      "submit_error": "ResultError",
+      "run_id": "ec133c09a0e14f0ba5c95aaeb47e6c03",
+      "status": "WAITING_APPROVAL",
+      "budgets": {
+        "steps": 3,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": null,
+      "output": null,
+      "approval": {
+        "id": "893251285b3d4899be612dc3e9ef3a51",
+        "digest": "f2c7a923a9df67edcbb94ad9cbad62be812e5cea1f9778e6fd42b0e98c07e57d",
+        "draft": "请先提供订单号，客服会查阅物流和退款记录。",
+        "draft_parent": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+      },
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_4"
+      ],
+      "fork_provenance": {
+        "source_run_id": "c385bba4711c410b9f6b4843e9a18d4f",
+        "source_checkpoint_id": 6,
+        "input_replaced": true
+      },
+      "calls": []
+    },
+    "easy_edited_approval": {
+      "pid": 43488,
+      "run_id": "ec133c09a0e14f0ba5c95aaeb47e6c03",
+      "status": "SUCCEEDED",
+      "budgets": {
+        "steps": 5,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": null,
+      "output": {
+        "draft": "请先提供订单号，客服会查阅物流和退款记录。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "approval": null,
+      "output_id": "944c73d886cb44a59269ab79017bcb13",
+      "output_parent": {
+        "draft": "请先提供订单号，客服会查阅物流和退款记录。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "formatter_input": {
+        "decision": "approved",
+        "input": "请先提供订单号，客服会查阅物流和退款记录。"
+      },
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ],
+        [
+          "ApprovalResolved",
+          "tester"
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_4",
+        "node_5"
+      ],
+      "fork_provenance": {
+        "source_run_id": "c385bba4711c410b9f6b4843e9a18d4f",
+        "source_checkpoint_id": 6,
+        "input_replaced": true
+      },
+      "calls": [
+        "format_reply"
+      ]
+    },
+    "langgraph_edited_approval": {
+      "pid": 28020,
+      "thread_id": "refund",
+      "error": null,
+      "next": [],
+      "output": {
+        "draft": "请先提供订单号，客服会查阅物流和退款记录。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "interrupts": [],
+      "reviewer": "tester",
+      "calls": [
+        "wait_for_review",
+        "format_reply"
+      ]
+    }
+  },
+  "rejected": {
+    "easy_pause": {
+      "pid": 24796,
+      "initial_status": "READY",
+      "run_id": "bd343c54cd54466dbddbb414b7d2dc2a",
+      "status": "WAITING_APPROVAL",
+      "budgets": {
+        "steps": 3,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": null,
+      "output": null,
+      "approval": {
+        "id": "942f30f081eb4788858e7723c26d4740",
+        "digest": "d1b1d859d65dec7c30df57852a3d074d4f9e32d2ff3c45cacf7df5f4ccc10ca1",
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "draft_parent": {
+          "prefix": "S-1042 包裹已 3 天未更新。",
+          "policy": "请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+        }
+      },
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_1",
+        "node_4",
+        "refund.node_1",
+        "refund.wording.draft"
+      ],
+      "calls": [
+        "prepare",
+        "read_policy",
+        "draft_refund"
+      ]
+    },
+    "langgraph_pause": {
+      "pid": 47432,
+      "thread_id": "refund",
+      "error": null,
+      "next": [
+        "review"
+      ],
+      "output": null,
+      "interrupts": [
+        {
+          "id": "4b64aa2540d7ad46b15644dff2c792d1",
+          "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+        }
+      ],
+      "reviewer": null,
+      "calls": [
+        "prepare",
+        "read_policy",
+        "draft_refund",
+        "wait_for_review"
+      ]
+    },
+    "easy_resume": {
+      "pid": 6396,
+      "run_id": "bd343c54cd54466dbddbb414b7d2dc2a",
+      "status": "SUCCEEDED",
+      "budgets": {
+        "steps": 5,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": null,
+      "output": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "rejected",
+        "ready_to_send": false
+      },
+      "approval": null,
+      "output_id": "1996659985674d148fe7a4a4a4723bb2",
+      "output_parent": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "rejected",
+        "ready_to_send": false
+      },
+      "formatter_input": {
+        "decision": "rejected",
+        "input": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+      },
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ],
+        [
+          "ApprovalResolved",
+          "tester"
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_1",
+        "node_4",
+        "node_5",
+        "refund.node_1",
+        "refund.wording.draft"
+      ],
+      "calls": [
+        "format_reply"
+      ]
+    },
+    "langgraph_resume": {
+      "pid": 38432,
+      "thread_id": "refund",
+      "error": null,
+      "next": [],
+      "output": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "rejected",
+        "ready_to_send": false
+      },
+      "interrupts": [],
+      "reviewer": "tester",
+      "calls": [
+        "wait_for_review",
+        "format_reply"
+      ]
+    }
+  },
+  "fault": {
+    "easy_pause": {
+      "pid": 19632,
+      "initial_status": "READY",
+      "run_id": "a99405fb909b4b95b5eb25ca22afc610",
+      "status": "WAITING_APPROVAL",
+      "budgets": {
+        "steps": 3,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": null,
+      "output": null,
+      "approval": {
+        "id": "9d6b863dc368472b87db4bf966dc145e",
+        "digest": "d1b1d859d65dec7c30df57852a3d074d4f9e32d2ff3c45cacf7df5f4ccc10ca1",
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "draft_parent": {
+          "prefix": "S-1042 包裹已 3 天未更新。",
+          "policy": "请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+        }
+      },
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_1",
+        "node_4",
+        "refund.node_1",
+        "refund.wording.draft"
+      ],
+      "calls": [
+        "prepare",
+        "read_policy",
+        "draft_refund"
+      ]
+    },
+    "langgraph_pause": {
+      "pid": 28568,
+      "thread_id": "refund",
+      "error": null,
+      "next": [
+        "review"
+      ],
+      "output": null,
+      "interrupts": [
+        {
+          "id": "cb7020a79fad3f16cf6ab31f2c925ae9",
+          "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+        }
+      ],
+      "reviewer": null,
+      "calls": [
+        "prepare",
+        "read_policy",
+        "draft_refund",
+        "wait_for_review"
+      ]
+    },
+    "easy_resume": {
+      "pid": 47912,
+      "run_id": "a99405fb909b4b95b5eb25ca22afc610",
+      "status": "FAILED",
+      "budgets": {
+        "steps": 5,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": "NodeExecutionError",
+      "output": null,
+      "approval": null,
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ],
+        [
+          "ApprovalResolved",
+          "tester"
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_1",
+        "node_4",
+        "node_5",
+        "refund.node_1",
+        "refund.wording.draft"
+      ],
+      "calls": [
+        "format_reply"
+      ]
+    },
+    "langgraph_resume": {
+      "pid": 45544,
+      "thread_id": "refund",
+      "error": "RuntimeError",
+      "next": [
+        "finish"
+      ],
+      "output": null,
+      "interrupts": [],
+      "reviewer": "tester",
+      "calls": [
+        "wait_for_review",
+        "format_reply"
+      ]
+    },
+    "easy_retry": {
+      "pid": 53884,
+      "run_id": "a99405fb909b4b95b5eb25ca22afc610",
+      "status": "FAILED",
+      "budgets": {
+        "steps": 5,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": "NodeExecutionError",
+      "output": null,
+      "approval": null,
+      "audit": [
+        [
+          "ApprovalRequested",
+          null
+        ],
+        [
+          "ApprovalResolved",
+          "tester"
+        ]
+      ],
+      "checkpoint_paths": [
+        "node_1",
+        "node_4",
+        "node_5",
+        "refund.node_1",
+        "refund.wording.draft"
+      ],
+      "calls": []
+    },
+    "langgraph_retry": {
+      "pid": 35652,
+      "thread_id": "refund",
+      "error": null,
+      "next": [],
+      "output": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "interrupts": [],
+      "reviewer": "tester",
+      "calls": [
+        "format_reply"
+      ]
+    },
+    "easy_replay": {
+      "pid": 53888,
+      "source_checkpoint": {
+        "id": 8,
+        "budgets": {
+          "steps": 4,
+          "model_requests": 0,
+          "tool_calls": 1
+        },
+        "next_nodes": [
+          "node_5"
+        ]
+      },
+      "source_status": "FAILED",
+      "source_output": [],
+      "run_id": "e28b64c9291848fda387de83b1a720c1",
+      "status": "SUCCEEDED",
+      "budgets": {
+        "steps": 5,
+        "model_requests": 0,
+        "tool_calls": 1
+      },
+      "error": null,
+      "output": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "approval": null,
+      "output_id": "459250b23a7842548be9b947ca52ac3a",
+      "output_parent": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "formatter_input": {
+        "decision": "approved",
+        "input": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。"
+      },
+      "audit": [],
+      "checkpoint_paths": [
+        "node_5"
+      ],
+      "fork_provenance": {
+        "source_run_id": "a99405fb909b4b95b5eb25ca22afc610",
+        "source_checkpoint_id": 8,
+        "input_replaced": false
+      },
+      "calls": [
+        "format_reply"
+      ]
+    },
+    "langgraph_replay": {
+      "pid": 38640,
+      "thread_id": "refund",
+      "error": null,
+      "checkpoint_id": "1f1e558c-fb96-6207-8003-26982a291900",
+      "next": [],
+      "output": {
+        "draft": "S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。",
+        "decision": "approved",
+        "ready_to_send": true
+      },
+      "interrupts": [],
+      "reviewer": "tester",
+      "calls": [
+        "format_reply"
+      ]
+    }
+  },
+  "easy_zero_tool_budget": {
+    "pid": 50276,
+    "initial_status": "READY",
+    "run_id": "f8a782d1181f4afeb1bf5c129aaf8a86",
+    "status": "FAILED",
+    "budgets": {
+      "steps": 2,
+      "model_requests": 0,
+      "tool_calls": 0
+    },
+    "error": "ExecutionLimitError",
+    "output": null,
+    "approval": null,
+    "audit": [],
+    "checkpoint_paths": [
+      "node_1",
+      "refund.node_1"
+    ],
+    "calls": [
+      "prepare"
+    ]
+  },
+  "easy_missing_tool_permission": "PermissionDeniedError",
+  "example": {
+    "path": "examples/compare_ticket.py",
+    "sha256": "8303bc83e1b6b24a303739e592522a001915c7ee595308131937c4002ed965fb",
+    "python": "3.10.20",
+    "dependencies": {
+      "langgraph": "1.2.24",
+      "langgraph-checkpoint-sqlite": "3.1.3",
+      "langgraph-checkpoint": "4.3.2",
+      "langchain-core": "1.7.7"
+    },
+    "storage": "independent local SQLite databases",
+    "langgraph_durability": "sync",
+    "model_requests": 0
+  }
+}

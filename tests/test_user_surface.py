@@ -150,7 +150,7 @@ class PublicWorkflowTests(SurfaceFixture, unittest.TestCase):
 
     def test_reserved_methods_cannot_be_shadowed_or_bind_candidate(self):
         graph = self.graph()
-        for name in ('run', 'arun', 'involve'):
+        for name in ('run', 'arun', 'involve', 'start_run', 'resume_run', 'aresume_run', 'fork_run'):
             candidate = Echo()
             with self.subTest(name=name):
                 with self.assertRaises(OwnershipError):

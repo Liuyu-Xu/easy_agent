@@ -1,0 +1,36 @@
+工单对比  |  SQLite 3.51.2  |  预热 1 次后交替实测 25 次
+SQLite  Easy Agent TRUNCATE/FULL  |  LangGraph WAL/FULL
+Easy Agent  合并登记与推进 · 每次调用打开并关闭连接 · 纯计算可重算
+两边均预建资料图和主图，计时包含业务运行和同步 SQLite 提交。
+每列显示耗时中位数（ms）和返回形式，差值 = Easy Agent − LangGraph。
+流程合计从资料整理到原流程完成，审批决定由脚本立即提交。
+
+[S-1043] 物流查询
+  阶段      Easy Agent                                   LangGraph                                    差值
+  资料整理     2.28  2 Info -> dict                         1.47  dict                                +0.81
+  首轮运行     6.46  SUCCEEDED / Info.data                  7.22  dict["result"]                      -0.75
+  流程合计     8.80                                         8.59                                      +0.21
+  业务结果一致  decision=auto  ready_to_send=True
+  草稿          S-1043 包裹已 3 天未更新。请提供订单号，我们会核对配送记录。
+
+[S-1042] 退款申请 · 批准
+  阶段      Easy Agent                                   LangGraph                                    差值
+  资料整理     2.49  2 Info -> dict                         1.27  dict                                +1.22
+  首轮运行    10.45  WAITING_APPROVAL / ApprovalRequest    15.36  __interrupt__ / Interrupt           -4.91
+  审批续跑     7.44  SUCCEEDED / Info.data                  3.33  dict["result"]                      +4.11
+  流程合计    20.48                                        19.73                                      +0.75
+  读取历史     0.72  10 checkpoints                         0.84  6 snapshots                         -0.12
+  重放末步     6.34  SUCCEEDED / new run_id                 2.55  dict["result"] / same thread        +3.79
+  改稿分叉     5.52  WAITING_APPROVAL / new run_id          2.24  __interrupt__ / new checkpoint      +3.28
+  业务结果一致  decision=approved  ready_to_send=True
+  草稿          S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。
+  改稿后待审    请先提供订单号，客服会查阅物流和退款记录。
+
+[S-1042] 退款申请 · 拒绝
+  阶段      Easy Agent                                   LangGraph                                    差值
+  资料整理     2.32  2 Info -> dict                         1.25  dict                                +1.07
+  首轮运行    10.42  WAITING_APPROVAL / ApprovalRequest    15.41  __interrupt__ / Interrupt           -4.99
+  审批续跑     7.75  SUCCEEDED / Info.data                  3.33  dict["result"]                      +4.42
+  流程合计    20.19                                        20.54                                      -0.36
+  业务结果一致  decision=rejected  ready_to_send=False
+  草稿          S-1042 包裹已 3 天未更新。请提供订单号，我们会核对配送状态和退款资格，核实后告知结果。

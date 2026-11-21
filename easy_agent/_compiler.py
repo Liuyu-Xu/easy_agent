@@ -6,11 +6,8 @@ lock, then builds the plan. Business process methods are not invoked here.
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import replace
 from hashlib import sha256
 import inspect
-import json
 from types import MappingProxyType
 from typing import Any, Mapping
 
@@ -25,30 +22,34 @@ from .errors import (
     UnsupportedFeatureError,
 )
 from .hub import HubNode
-from .node import Node, _NO_DEFAULT
+from .node import Node
 from .tools import Tool
 from ._api import validate_model_config
-from ._definition import definition_locked
+from ._definition import definition_view
 from ._plan import (
     _Edge,
     _JoinPlan,
     _NodePlan,
     _Plan,
+    _Topology,
     _ToolDescriptor,
     _compile_function,
+    _topological_order,
 )
 
 
 class _CompilerMixin:
     """Turns a graph definition into a validated plan."""
 
-    @definition_locked
+    @definition_view
     def _compile(
         self,
         *,
         max_steps_override: int | None,
         max_concurrency_override: int | None,
         for_run: bool,
+        max_model_requests: int | None = None,
+        max_tool_calls: int | None = None,
     ) -> _Plan:
         if not self._nodes:
             raise _safe_error(GraphValidationError, "Graph 至少需要一个 Node")
@@ -56,56 +57,52 @@ class _CompilerMixin:
                             ("运行覆盖 max_concurrency", max_concurrency_override)):
             if value is not None:
                 _validate_int(name, value, error_type=ConfigurationError)
+        for name, value in (("max_model_requests", max_model_requests), ("max_tool_calls", max_tool_calls)):
+            if value is not None:
+                _validate_int(name, value, minimum=0, error_type=ConfigurationError)
 
-        names_by_id = {node.id: name for name, node in self._nodes.items()}
+        topology = self._compile_topology()
+        if topology.has_cycle and max_steps_override is None and self._max_steps is None:
+            raise _safe_error(GraphValidationError, "包含循环的 Graph 必须显式设置 graph.max_steps")
         node_plans: dict[str, _NodePlan] = {}
-        incoming: dict[str, list[str]] = {node.id: [] for node in self._nodes.values()}
 
         resolver = _ConfigResolver(
             self._graph_defaults, self._env_file, self._api_key_env_explicit,
             tuple(self._nodes.values()),
         )
         public_values = resolver.public_values
-        self._validate_ports()
-        port_outgoing: dict[str, list[_Edge]] = {}
-        for edge in self._port_edges:
-            port_outgoing.setdefault(edge.source, []).append(edge)
+        graph_account = (
+            self._env_file is not None or self._api_key_env_explicit
+            or any(self._graph_defaults[key] is not None for key in ("provider", "model", "base_url"))
+        )
 
         for name, node in self._nodes.items():
-            if node.owner is not self or node.name != name:
-                raise _safe_error(OwnershipError, f"节点 {name} 的所有权或注册名称不一致")
-
-            is_model_node = getattr(node.process, "__func__", None) is Node.process
-            explicit_account_scope = (
-                self._env_file is not None
-                or node.env_file is not None
-                or self._api_key_env_explicit
-                or node.api_key_env is not None
-                or any(
-                    self._graph_defaults[key] is not None
-                    for key in ("provider", "model", "base_url")
-                )
-            )
+            structure = topology.nodes[node.id]
+            approval = structure.approval
+            process = node.process
+            async_process = inspect.iscoroutinefunction(process)
+            is_model_node = approval is None and getattr(process, "__func__", None) is Node.process
+            if node.replay_safe and (async_process or approval or structure.is_tool or node.tools or node.required_permissions):
+                raise _safe_error(GraphValidationError, f"节点 {name} 的 replay_safe 仅适用于无外部动作的同步 process")
             effective = resolver.resolve(
                 node,
-                resolve_account=is_model_node or explicit_account_scope,
+                resolve_account=(
+                    is_model_node or graph_account or node.env_file is not None or node.api_key_env is not None
+                ),
             )
-            hub_contract = node._hub_contract if isinstance(node, HubNode) else None
+            hub_contract = structure.hub_contract
             if hub_contract is not None:
-                if getattr(node.process, "__func__", None) is not Node.process:
+                if not is_model_node:
                     raise _safe_error(UnsupportedFeatureError, "首版 Hub 使用内置模型执行，不支持覆盖 process")
                 effective = {**effective, "prompt": hub_contract.prompt, "role": None}
-            standalone_tool = self._describe_tool(node) if isinstance(node, Tool) else None
-            if standalone_tool is not None:
-                self._check_tool_admission(standalone_tool, name)
-
-            if not node.required_permissions.issubset(self._allowed_permissions):
+            if structure.is_tool:
+                self._check_tool_admission(node, node.tool_name, name)
+            elif not node.required_permissions.issubset(self._allowed_permissions):
                 missing = sorted(node.required_permissions - self._allowed_permissions)
                 raise _safe_error(PermissionDeniedError,
                     f"节点 {name} 请求了未授权权限：{missing}"
                 )
-            tool_names: list[str] = []
-            tool_descriptors: list[_ToolDescriptor] = []
+            tools: dict[str, _ToolDescriptor] = {}
             for tool in node.tools:
                 if isinstance(tool, Tool):
                     if tool.owner is not None:
@@ -126,18 +123,16 @@ class _CompilerMixin:
                     )
                 if not isinstance(tool_name, str) or not tool_name:
                     raise _safe_error(GraphValidationError, f"节点 {name} 包含没有有效 name 的工具")
-                if tool_name in tool_names:
+                if tool_name in tools:
                     raise _safe_error(GraphValidationError,
                         f"节点 {name} 包含重名工具：{tool_name}"
                     )
-                tool_names.append(tool_name)
-                descriptor = self._describe_tool(tool, internal=True)
-                self._check_tool_admission(descriptor, name)
-                tool_descriptors.append(descriptor)
-            public_values[f"nodes.{name}.tools"] = ",".join(tool_names)
+                self._check_tool_admission(tool, tool_name, name)
+                tools[tool_name] = self._describe_tool(tool, tool_name)
+            public_values[f"nodes.{name}.tools"] = ",".join(tools)
 
             if is_model_node:
-                validate_model_config(
+                effective["_model_url"] = validate_model_config(
                     effective, output_schema=node.output_schema,
                     api_key=resolver.secret_values.get(effective['_secret_id']),
                     require_secret=for_run or node.env_file is not None,
@@ -151,93 +146,10 @@ class _CompilerMixin:
             if node.role is not None:
                 public_values[f"nodes.{name}.role"] = node.role
 
-            deliveries = tuple(_Edge(node.id, target) for target in node._outgoing) + tuple(port_outgoing.get(node.id, ()))
-            for target_id in dict.fromkeys(edge.target for edge in deliveries):
-                if target_id not in names_by_id:
-                    raise _safe_error(GraphValidationError,
-                        f"节点 {name} 指向已删除或未注册的目标 {target_id}"
-                    )
-                incoming[target_id].append(node.id)
-            if node._route_rule is not None:
-                for _, target_id in node._route_rule.cases:
-                    if target_id is not None:
-                        if target_id not in names_by_id:
-                            raise _safe_error(GraphValidationError,
-                                f"节点 {name} 的 route 指向已删除目标 {target_id}"
-                            )
-                        incoming[target_id].append(node.id)
-                default_id = node._route_rule.default_target_id
-                if default_id is not _NO_DEFAULT and default_id is not None:
-                    if default_id not in names_by_id:
-                        raise _safe_error(GraphValidationError,
-                            f"节点 {name} 的 default route 指向已删除目标 {default_id}"
-                        )
-                    incoming[default_id].append(node.id)
-
-            node_plans[node.id] = _NodePlan(
-                node_id=node.id,
-                name=name,
-                outgoing=tuple(dict.fromkeys(edge.target for edge in deliveries)),
-                route_rule=node._route_rule,
-                receive_rule=node._receive_rule,
-                effective_config=MappingProxyType(effective),
-                input_schema=node.input_schema,
-                output_schema=node.output_schema,
-                max_parallelism=node.max_parallelism,
-                process=node.process,
-                tools=tuple(tool_descriptors),
-                tool=standalone_tool,
-                deliveries=deliveries,
-                hub_contract=hub_contract,
+            node_plans[node.id] = structure._replace(
+                effective_config=MappingProxyType(effective), process=process,
+                tools=tuple(tools.values()), async_process=async_process, replay_safe=node.replay_safe,
             )
-
-        start_ids = self._resolve_start(node_plans, incoming)
-        reachable = self._reachable(start_ids, node_plans)
-        if reachable != set(node_plans):
-            missing = sorted(names_by_id[item] for item in set(node_plans) - reachable)
-            raise _safe_error(GraphValidationError, f"存在从入口不可达的节点：{missing}")
-
-        has_cycle, cyclic_components = self._cycle_components(node_plans)
-        roots = {node_id for node_id, sources in incoming.items() if not sources}
-        if not has_cycle and set(start_ids) != roots:
-            raise _safe_error(GraphValidationError, "start 必须覆盖全部零入度节点")
-        if self._end_ids is not None:
-            if has_cycle or any(node.route_rule is not None for node in node_plans.values()):
-                raise _safe_error(UnsupportedFeatureError, "显式 start/end 当前仅支持无条件无环图")
-            leaves = {node_id for node_id, node in node_plans.items() if not node.outgoing}
-            if set(self._end_ids) != leaves:
-                raise _safe_error(GraphValidationError, "end 必须覆盖全部终点")
-        if has_cycle:
-            if self._start_ids is None or len(start_ids) != 1:
-                raise _safe_error(GraphValidationError, "包含循环的 Graph 必须显式设置单个 graph.start")
-            if max_steps_override is None and self._max_steps is None:
-                raise _safe_error(GraphValidationError, "包含循环的 Graph 必须显式设置 graph.max_steps")
-            if len(cyclic_components) != 1:
-                raise _safe_error(UnsupportedFeatureError, "当前版本只支持一个有界单路径反馈循环")
-            component = cyclic_components[0]
-            for node_id in component:
-                plan_node = node_plans[node_id]
-                if len(plan_node.outgoing) > 1 or plan_node.receive_rule is not None:
-                    raise _safe_error(UnsupportedFeatureError, "当前版本不支持并行或汇合参与循环")
-                internal_targets = [
-                    target
-                    for target in self._all_targets(plan_node)
-                    if target is not None and target in component
-                ]
-                if len(internal_targets) > 1:
-                    raise _safe_error(UnsupportedFeatureError, "当前版本循环在每个节点只允许一个回传方向")
-
-        simple = not has_cycle and not any(node.route_rule is not None for node in node_plans.values())
-        if simple:
-            if self._end_ids is None and sum(not node.outgoing for node in node_plans.values()) != 1:
-                raise _safe_error(ResultError, "多个终点必须显式声明 end")
-        else:
-            if any(node.hub_contract is not None for node in node_plans.values()):
-                raise _safe_error(UnsupportedFeatureError, "Hub 仅支持固定无条件 DAG")
-            self._validate_joins_and_broadcasts(node_plans, incoming, names_by_id, start_ids)
-        node_plans = self._prepare_joins(node_plans, incoming, simple)
-        if not self._has_possible_result(node_plans, reachable):
-            raise _safe_error(ResultError, "Graph 没有可到达的结果出口")
 
         resolved_max_steps = (
             max_steps_override
@@ -251,26 +163,149 @@ class _CompilerMixin:
             secret_sources=MappingProxyType(resolver.secret_sources),
             max_steps=resolved_max_steps,
             max_concurrency=resolved_concurrency,
+            max_model_requests=max_model_requests,
+            max_tool_calls=max_tool_calls,
         )
 
-        export = self.to_dict()
-        topology_hash = sha256(
-            json.dumps(export, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        ).hexdigest()
         return _Plan(
-            topology_hash=topology_hash,
-            nodes=MappingProxyType(node_plans),
-            names_by_id=MappingProxyType(names_by_id),
-            start_ids=start_ids,
-            end_ids=self._end_ids,
-            config=config,
+            nodes=MappingProxyType(node_plans), start_ids=topology.start_ids, end_ids=self._end_ids,
+            config=config, conditional=topology.conditional, priority=topology.priority,
         )
-    def _validate_ports(self) -> None:
-        inputs, outputs = {}, {}
+
+    def _compile_topology(self) -> _Topology:
+        if self._topology_cache is not None:
+            return self._topology_cache
+        node_plans: dict[str, _NodePlan] = {}
+        incoming: dict[str, list[str]] = {node.id: [] for node in self._nodes.values()}
+        port_outgoing = self._validate_ports()
+        empty_config = MappingProxyType({})
+        for name, node in self._nodes.items():
+            if node.owner is not self or node.name != name:
+                raise _safe_error(OwnershipError, f"节点 {name} 的所有权或注册名称不一致")
+            approval = node._approval_spec
+            if approval is not None:
+                rule = node._route_rule
+                if rule is None or rule.field != "decision" or {
+                    value for value, _ in rule.cases
+                } != {"approved", "rejected", "expired"}:
+                    raise _safe_error(GraphValidationError,
+                        f"审批节点 {name} 须声明 decision 的 approved、rejected、expired 路由"
+                    )
+            deliveries = tuple(_Edge(node.id, target) for target in node._outgoing) + tuple(port_outgoing.get(node.id, ()))
+            outgoing = tuple(dict.fromkeys(edge.target for edge in deliveries))
+            for target_id in outgoing:
+                if target_id not in incoming:
+                    raise _safe_error(GraphValidationError,
+                        f"节点 {name} 指向已删除或未注册的目标 {target_id}"
+                    )
+                incoming[target_id].append(node.id)
+            if node._route_rule is not None:
+                for target_id in node._route_rule.targets:
+                    if target_id is None:
+                        continue
+                    if target_id not in incoming:
+                        raise _safe_error(GraphValidationError,
+                            f"节点 {name} 的 route 指向已删除目标 {target_id}"
+                        )
+                    incoming[target_id].append(node.id)
+
+            node_plans[node.id] = _NodePlan(
+                node_id=node.id,
+                name=name,
+                outgoing=outgoing,
+                route_rule=node._route_rule,
+                receive_rule=node._receive_rule,
+                effective_config=empty_config,
+                input_schema=node.input_schema,
+                output_schema=node.output_schema,
+                max_parallelism=node.max_parallelism,
+                process=None,
+                tools=(),
+                is_tool=isinstance(node, Tool),
+                deliveries=deliveries,
+                hub_contract=node._hub_contract if isinstance(node, HubNode) else None,
+                approval=approval,
+            )
+
+        start_ids = self._resolve_start(node_plans, incoming)
+        targets = {node_id: node.targets for node_id, node in node_plans.items()}
+        reachable = self._reachable(start_ids, targets)
+        if len(reachable) != len(node_plans):
+            missing = sorted(node.name for node_id, node in node_plans.items() if node_id not in reachable)
+            raise _safe_error(GraphValidationError, f"存在从入口不可达的节点：{missing}")
+
+        routed = any(node.route_rule is not None for node in node_plans.values())
+        conditional = routed and self._end_ids is not None
+        order = _topological_order({
+            node_id: tuple(target for target in successors if target is not None)
+            for node_id, successors in targets.items()
+        })
+        has_cycle = len(order) != len(node_plans)
+        roots = {node_id for node_id, sources in incoming.items() if not sources}
+        if not has_cycle and set(start_ids) != roots:
+            raise _safe_error(GraphValidationError, "start 必须覆盖全部零入度节点")
+        if self._end_ids is not None:
+            if has_cycle:
+                raise _safe_error(UnsupportedFeatureError, "显式 start/end 要求无环图")
+            if conditional and (
+                len(self._end_ids) != 1
+                or any(None in successors for successors in targets.values())
+            ):
+                raise _safe_error(UnsupportedFeatureError, "条件图的路径必须汇入同一个显式出口")
+            leaves = {node_id for node_id, successors in targets.items() if not successors}
+            if set(self._end_ids) != leaves:
+                raise _safe_error(GraphValidationError, "end 必须覆盖全部终点")
+        if has_cycle:
+            if self._start_ids is None or len(start_ids) != 1:
+                raise _safe_error(GraphValidationError, "包含循环的 Graph 必须显式设置单个 graph.start")
+            cyclic = self._cycle_components(targets)
+            if len(cyclic) != 1:
+                raise _safe_error(UnsupportedFeatureError, "当前版本只支持一个有界单路径反馈循环")
+            component = cyclic[0]
+            for node_id in component:
+                plan_node = node_plans[node_id]
+                if len(plan_node.outgoing) > 1 or plan_node.receive_rule is not None:
+                    raise _safe_error(UnsupportedFeatureError, "当前版本不支持并行或汇合参与循环")
+                internal_targets = [
+                    target
+                    for target in targets[node_id] if target in component
+                ]
+                if len(internal_targets) > 1:
+                    raise _safe_error(UnsupportedFeatureError, "当前版本循环在每个节点只允许一个回传方向")
+
+        if (routed or has_cycle) and any(node.hub_contract is not None for node in node_plans.values()):
+            raise _safe_error(UnsupportedFeatureError, "Hub 仅支持固定无条件 DAG")
+        simple = not has_cycle and (not routed or conditional)
+        if simple:
+            if self._end_ids is None and sum(not node.outgoing for node in node_plans.values()) != 1:
+                raise _safe_error(ResultError, "多个终点必须显式声明 end")
+        else:
+            self._validate_joins_and_broadcasts(node_plans, incoming, start_ids)
+        self._prepare_joins(
+            node_plans, incoming, simple, nested=conditional or self._nested_joins, order=order,
+        )
+        if not any(not successors or None in successors for successors in targets.values()):
+            raise _safe_error(ResultError, "Graph 没有可到达的结果出口")
+
+        priority = None
+        if self._schedule == "critical_path":
+            if has_cycle:
+                raise _safe_error(UnsupportedFeatureError, "critical_path 适用于无环图")
+            ranks = {}
+            for node_id in reversed(order):
+                ranks[node_id] = 1 + max((ranks[target] for target in targets[node_id] if target is not None), default=0)
+            priority = MappingProxyType(ranks)
+        topology = _Topology(MappingProxyType(node_plans), start_ids, conditional, has_cycle, priority)
+        object.__setattr__(self, "_topology_cache", topology)
+        return topology
+
+    def _validate_ports(self) -> dict[str, list[_Edge]]:
+        inputs, outputs, outgoing = {}, {}, {}
         for edge in self._port_edges:
             if edge.source not in self._nodes_by_id or edge.target not in self._nodes_by_id:
                 raise _safe_error(GraphValidationError, "端口关系引用了未注册节点")
             source, target = self._nodes_by_id[edge.source], self._nodes_by_id[edge.target]
+            outgoing.setdefault(edge.source, []).append(edge)
             if isinstance(source, HubNode) and isinstance(target, HubNode):
                 raise _safe_error(UnsupportedFeatureError, "Hub 串联协议尚未定稿")
             if edge.input is not None:
@@ -283,8 +318,6 @@ class _CompilerMixin:
                 outputs.setdefault(source.id, []).append(edge.output)
         for node in self._nodes.values():
             if not isinstance(node, HubNode):
-                if any(isinstance(self._nodes_by_id.get(target), HubNode) for target in node._outgoing):
-                    raise _safe_error(GraphValidationError, "连接 Hub 必须显式指定端口")
                 continue
             if node._outgoing or node._route_rule is not None or node._receive_rule is not None:
                 raise _safe_error(GraphValidationError, "Hub 不能混用普通连接、route 或 receive")
@@ -293,93 +326,77 @@ class _CompilerMixin:
             ports_in, ports_out = inputs.get(node.id, []), outputs.get(node.id, [])
             if sorted(ports_in) != sorted(node.input_keys) or sorted(ports_out) != list(range(node.output_count)):
                 raise _safe_error(GraphValidationError, "Hub 端口必须各绑定一次，不能重复或悬空")
-            targets = [edge.target for edge in self._port_edges if edge.source == node.id]
+            targets = [edge.target for edge in outgoing.get(node.id, ())]
             if len(set(targets)) != len(targets):
                 raise _safe_error(UnsupportedFeatureError, "同一 Hub 多个输出连接同一目标的协议尚未定稿")
+        return outgoing
+
     def _prepare_joins(self, nodes: dict[str, _NodePlan], incoming: dict[str, list[str]],
-                       simple: bool) -> dict[str, _NodePlan]:
-        result = {}
+                       simple: bool, *, nested: bool, order: list[str]) -> None:
         for node_id, plan in nodes.items():
             receive = plan.receive_rule
-            if simple and receive is not None and set(receive.source_ids) != set(incoming[node_id]):
+            upstream = set(incoming[node_id])
+            if simple and receive is not None and set(receive.source_ids) != upstream:
                 raise _safe_error(GraphValidationError, "简单 DAG 的 receive 必须包含全部直接上游")
             if plan.hub_contract is not None:
                 sources = tuple((key, key) for key in plan.hub_contract.input_keys)
             elif receive is not None:
                 sources = tuple((source, nodes[source].name) for source in receive.source_ids)
-            elif simple and len(incoming[node_id]) > 1:
-                sources = tuple((source, nodes[source].name) for source in nodes if source in incoming[node_id])
+            elif simple and len(upstream) > 1:
+                sources = tuple((source, nodes[source].name) for source in nodes if source in upstream)
             else:
-                sources = ()
-            result[node_id] = replace(plan, join=_JoinPlan(sources, simple) if sources else None)
-        if simple:
+                continue
+            nodes[node_id] = plan._replace(join=_JoinPlan(sources, simple))
+        if simple and not nested:
             # Each supported path has at most one multi-input convergence.
             # Nested batches remain a separate public contract.
-            remaining = {node: len(set(sources)) for node, sources in incoming.items()}
-            ready = deque(node for node, count in remaining.items() if count == 0)
             depth = dict.fromkeys(nodes, 0)
-            while ready:
-                node = ready.popleft()
-                merging = result[node].join is not None and len(result[node].join.sources) > 1
+            for node in order:
+                join = nodes[node].join
+                merging = join is not None and len(join.sources) > 1
                 if merging and depth[node]:
                     raise _safe_error(UnsupportedFeatureError, "嵌套多输入汇合协议尚未定稿，见 Hub 问题文件")
-                for target in result[node].outgoing:
+                for target in nodes[node].outgoing:
                     depth[target] = max(depth[target], depth[node] + int(merging))
-                    remaining[target] -= 1
-                    if remaining[target] == 0:
-                        ready.append(target)
-        return result
-    def _describe_tool(self, tool: Any, *, internal: bool = False) -> _ToolDescriptor:
-        name = tool.tool_name if isinstance(tool, Tool) else tool.__name__
+
+    def _describe_tool(self, tool: Any, name: str) -> _ToolDescriptor:
+        if not isinstance(tool, Tool):
+            parameters, spec = _compile_function(tool, name)
+            return _ToolDescriptor(name, tool, spec, parameters)
+
+        schema = {"type": "object"}
+        if tool.input_schema not in {None, dict}:
+            try:
+                if not callable(getattr(tool.input_schema, "model_validate", None)):
+                    raise ValueError()
+                schema = tool.input_schema.model_json_schema()
+                if schema.get("type") != "object":
+                    raise ValueError()
+            except Exception:
+                raise _safe_error(UnsupportedFeatureError,
+                    f"内部工具 {name} 的输入 Schema 必须接受 JSON 对象"
+                ) from None
+        return _ToolDescriptor(
+            name, tool.process,
+            {"type": "function", "function": {
+                "name": name, "description": tool.description, "parameters": schema,
+            }},
+            kind="tool", input_schema=tool.input_schema, output_schema=tool.output_schema,
+        )
+
+    def _check_tool_admission(self, tool: Any, name: str, node_name: str) -> None:
         effect = getattr(tool, "side_effect", False)
         if not isinstance(effect, bool):
             raise _safe_error(GraphValidationError, f"工具 {name} 的 side_effect 必须是 bool")
-        parameters = ()
-        if isinstance(tool, Tool):
-            schema = {"type": "object"}
-            if internal and tool.input_schema not in {None, dict}:
-                try:
-                    if not callable(getattr(tool.input_schema, "model_validate", None)):
-                        raise ValueError()
-                    schema = tool.input_schema.model_json_schema()
-                    if schema.get("type") != "object":
-                        raise ValueError()
-                except Exception:
-                    raise _safe_error(UnsupportedFeatureError,
-                        f"内部工具 {name} 的输入 Schema 必须接受 JSON 对象"
-                    ) from None
-            spec = {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": tool.description,
-                    "parameters": schema,
-                },
-            }
-            kind = "tool"
-        else:
-            parameters, spec = _compile_function(tool, name)
-            kind = "function"
-        return _ToolDescriptor(
-            name=name,
-            required_permissions=frozenset(getattr(tool, "required_permissions", ())),
-            side_effect=effect,
-            callable=tool.process if isinstance(tool, Tool) else tool,
-            kind=kind,
-            spec=spec,
-            parameters=parameters,
-            input_schema=tool.input_schema if isinstance(tool, Tool) else None,
-            output_schema=tool.output_schema if isinstance(tool, Tool) else None,
-        )
-    def _check_tool_admission(self, tool: _ToolDescriptor, node_name: str) -> None:
-        if tool.name not in self._allowed_tools:
-            raise _safe_error(PermissionDeniedError, f"节点 {node_name} 使用了未授权工具：{tool.name}")
-        if not tool.required_permissions.issubset(self._allowed_permissions):
-            missing = sorted(tool.required_permissions - self._allowed_permissions)
-            raise _safe_error(PermissionDeniedError, f"工具 {tool.name} 请求了未授权权限：{missing}")
-        if tool.side_effect:
+        permissions = frozenset(getattr(tool, "required_permissions", ()))
+        if name not in self._allowed_tools:
+            raise _safe_error(PermissionDeniedError, f"节点 {node_name} 使用了未授权工具：{name}")
+        if not permissions.issubset(self._allowed_permissions):
+            missing = sorted(permissions - self._allowed_permissions)
+            raise _safe_error(PermissionDeniedError, f"工具 {name} 请求了未授权权限：{missing}")
+        if effect:
             raise _safe_error(UnsupportedFeatureError,
-                f"副作用工具 {tool.name} 尚不支持；当前仅允许 side_effect=False 的工具"
+                f"副作用工具 {name} 尚不支持；当前仅允许 side_effect=False 的工具"
             )
     def _resolve_start(
         self, nodes: Mapping[str, _NodePlan], incoming: Mapping[str, list[str]]
@@ -394,7 +411,9 @@ class _CompilerMixin:
                 f"无法自动识别唯一入口，发现 {len(roots)} 个零入度节点；请设置 graph.start"
             )
         return (roots[0],)
-    def _reachable(self, start_ids: tuple[str, ...], nodes: Mapping[str, _NodePlan]) -> set[str]:
+    def _reachable(
+        self, start_ids: tuple[str, ...], targets: Mapping[str, tuple[str | None, ...]],
+    ) -> set[str]:
         seen: set[str] = set()
         stack = list(start_ids)
         while stack:
@@ -402,26 +421,18 @@ class _CompilerMixin:
             if node_id in seen:
                 continue
             seen.add(node_id)
-            for target in self._all_targets(nodes[node_id]):
-                if target is not None:
-                    stack.append(target)
+            stack.extend(target for target in targets[node_id] if target is not None)
         return seen
-    def _all_targets(self, node: _NodePlan) -> tuple[str | None, ...]:
-        if node.route_rule is not None:
-            targets: list[str | None] = [target for _, target in node.route_rule.cases]
-            if node.route_rule.default_target_id is not _NO_DEFAULT:
-                targets.append(node.route_rule.default_target_id)  # type: ignore[arg-type]
-            return tuple(targets)
-        return tuple(node.outgoing)
+
     def _cycle_components(
-        self, nodes: Mapping[str, _NodePlan]
-    ) -> tuple[bool, list[set[str]]]:
+        self, targets: Mapping[str, tuple[str | None, ...]],
+    ) -> list[set[str]]:
         index = 0
         stack: list[str] = []
         on_stack: set[str] = set()
         indices: dict[str, int] = {}
         low: dict[str, int] = {}
-        components: list[set[str]] = []
+        cyclic: list[set[str]] = []
 
         def visit(node_id: str) -> None:
             nonlocal index
@@ -430,7 +441,7 @@ class _CompilerMixin:
             index += 1
             stack.append(node_id)
             on_stack.add(node_id)
-            for target in self._all_targets(nodes[node_id]):
+            for target in targets[node_id]:
                 if target is None:
                     continue
                 if target not in indices:
@@ -446,29 +457,22 @@ class _CompilerMixin:
                     component.add(item)
                     if item == node_id:
                         break
-                components.append(component)
+                if len(component) > 1 or node_id in targets[node_id]:
+                    cyclic.append(component)
 
-        for node_id in nodes:
+        for node_id in targets:
             if node_id not in indices:
                 visit(node_id)
 
-        cyclic: list[set[str]] = []
-        for component in components:
-            if len(component) > 1:
-                cyclic.append(component)
-            else:
-                node_id = next(iter(component))
-                if node_id in self._all_targets(nodes[node_id]):
-                    cyclic.append(component)
-        return bool(cyclic), cyclic
+        return cyclic
+
     def _validate_joins_and_broadcasts(
         self,
         nodes: Mapping[str, _NodePlan],
         incoming: Mapping[str, list[str]],
-        names_by_id: Mapping[str, str],
         start_ids: tuple[str, ...],
     ) -> None:
-        joins_by_broadcaster: dict[str, str] = {}
+        joins_by_broadcaster: set[str] = set()
         forks = [(node.node_id, node.outgoing) for node in nodes.values()
                  if node.route_rule is None and len(node.outgoing) > 1]
         if len(start_ids) > 1:
@@ -477,12 +481,8 @@ class _CompilerMixin:
             receive = plan.receive_rule
             if receive is None:
                 continue
-            if not set(receive.source_ids).issubset(set(incoming[node_id])):
-                missing = [
-                    names_by_id[source]
-                    for source in receive.source_ids
-                    if source not in incoming[node_id]
-                ]
+            missing = [self._target_name(source) for source in receive.source_ids if source not in incoming[node_id]]
+            if missing:
                 raise _safe_error(GraphValidationError,
                     f"汇合节点 {plan.name} 缺少来源连接：{missing}"
                 )
@@ -504,7 +504,6 @@ class _CompilerMixin:
                 for branch_start in branches:
                     terminal = self._linear_branch_terminal(
                         branch_start=branch_start,
-                        join_id=node_id,
                         expected_sources=source_set,
                         nodes=nodes,
                     )
@@ -526,12 +525,10 @@ class _CompilerMixin:
             broadcaster_id = broadcasters[0]
             if broadcaster_id in joins_by_broadcaster:
                 raise _safe_error(UnsupportedFeatureError, "同一次广播不能声明多个结构化汇合")
-            joins_by_broadcaster[broadcaster_id] = node_id
+            joins_by_broadcaster.add(broadcaster_id)
 
         for plan in nodes.values():
-            if len(plan.outgoing) <= 1:
-                continue
-            if self._end_ids is None and plan.node_id not in joins_by_broadcaster:
+            if len(plan.outgoing) > 1 and plan.node_id not in joins_by_broadcaster:
                 raise _safe_error(ResultError,
                     f"广播节点 {plan.name} 的并行分支没有显式、结构化的 all 汇合"
                 )
@@ -539,7 +536,6 @@ class _CompilerMixin:
         self,
         *,
         branch_start: str,
-        join_id: str,
         expected_sources: frozenset[str],
         nodes: Mapping[str, _NodePlan],
     ) -> str | None:
@@ -550,16 +546,7 @@ class _CompilerMixin:
         while current not in seen:
             seen.add(current)
             if current in expected_sources:
-                source = nodes[current]
-                if (
-                    source.route_rule is None
-                    and source.receive_rule is None
-                    and source.outgoing == (join_id,)
-                ):
-                    return current
-                return None
-            if current == join_id:
-                return None
+                return current
             item = nodes[current]
             if (
                 item.route_rule is not None
@@ -569,16 +556,3 @@ class _CompilerMixin:
                 return None
             current = item.outgoing[0]
         return None
-    def _has_possible_result(
-        self, nodes: Mapping[str, _NodePlan], reachable: set[str]
-    ) -> bool:
-        for node_id in reachable:
-            node = nodes[node_id]
-            if node.route_rule is None and not node.outgoing:
-                return True
-            if node.route_rule is not None:
-                if any(target is None for _, target in node.route_rule.cases):
-                    return True
-                if node.route_rule.default_target_id is None:
-                    return True
-        return False

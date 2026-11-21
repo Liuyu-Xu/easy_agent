@@ -1,0 +1,54 @@
+{
+  "sqlite": "3.51.2",
+  "ticket_approved_all_phases": {
+    "log_append_opens": 1,
+    "main_db_opens": 8,
+    "info_serializations": 19,
+    "insert": 97,
+    "select": 43,
+    "commit": 24,
+    "update": 21
+  },
+  "compile_chain_1024": {
+    "cold_ms": 13.537,
+    "warm_ms": 7.713
+  },
+  "eight_async_io_branches": {
+    "easy_agent": {
+      "p50_ms": 149.219,
+      "peak": 4
+    },
+    "langgraph": {
+      "p50_ms": 110.625,
+      "peak": 4
+    }
+  },
+  "unbalanced_async_io_paths": {
+    "easy_agent": {
+      "p50_ms": 293.124,
+      "peak": 2,
+      "first_successor_ms": 117.841
+    },
+    "langgraph": {
+      "p50_ms": 354.261,
+      "peak": 2,
+      "first_successor_ms": 185.34
+    }
+  },
+  "scheduling_ms": {
+    "fifo": 246.114,
+    "critical_path": 125.958
+  },
+  "ticket_sessions_ms": {
+    "shipping": {
+      "easy_default": 41.947,
+      "easy_session": 39.942,
+      "langgraph": 8.795
+    },
+    "refund": {
+      "easy_default": 86.923,
+      "easy_session": 79.094,
+      "langgraph": 25.54
+    }
+  }
+}

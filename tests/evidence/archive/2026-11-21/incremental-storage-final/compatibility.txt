@@ -1,0 +1,2 @@
+Previous runtime saved WAITING_APPROVAL 6 checkpoints
+Current runtime resumed SUCCEEDED, forked old approval and read mixed events

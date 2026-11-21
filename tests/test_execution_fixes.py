@@ -594,8 +594,8 @@ class ToolDeclarationTests(FixTestCase):
             graph.validate()
 
 
-class LegacyToolTests(FixTestCase):
-    def test_legacy_tool_does_not_block_the_event_loop(self):
+class BlockingToolTests(FixTestCase):
+    def test_sync_tool_does_not_block_the_event_loop(self):
         marks = {}
 
         class Start(Node):
@@ -603,8 +603,8 @@ class LegacyToolTests(FixTestCase):
                 marks["t0"] = time.perf_counter()
                 return Info("go")
 
-        class Legacy(Tool):
-            def invoke(self, info):
+        class SlowTool(Tool):
+            def process(self, info):
                 time.sleep(0.2)
                 return info
 
@@ -615,12 +615,12 @@ class LegacyToolTests(FixTestCase):
                 return Info("B")
 
         graph = self.graph(execution="async", max_concurrency=2,
-                           allowed_tools={"Legacy"})
-        graph.begin, graph.legacy, graph.timed = Start(), Legacy(), Timed()
-        graph.begin.send_to(graph.legacy)
+                           allowed_tools={"SlowTool"})
+        graph.begin, graph.slow, graph.timed = Start(), SlowTool(), Timed()
+        graph.begin.send_to(graph.slow)
         graph.begin.send_to(graph.timed)
         graph.start = [graph.begin]
-        graph.end = [graph.legacy, graph.timed]
+        graph.end = [graph.slow, graph.timed]
         graph.run([Info("x")])
         self.assertLess(marks["done"], 0.15)
 

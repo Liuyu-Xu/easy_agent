@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from typing import Any
 
@@ -10,15 +9,10 @@ from .errors import _safe_error, UnsupportedFeatureError
 from .info import Info
 from .config import _UNSET
 from .node import Node
-from ._blocking import submit_blocking
 
 
 class Tool(Node):
-    """A graph node with a compatibility bridge for legacy ``invoke`` methods.
-
-    New subclasses may override ``process`` directly.  Existing subclasses that
-    only override ``invoke`` continue to work through the default bridge.
-    """
+    """A graph node with explicit ``process(info)`` behavior."""
 
     side_effect = False
 
@@ -47,21 +41,7 @@ class Tool(Node):
         super().__setattr__(name, value)
 
     async def process(self, info: Info) -> Info:
-        legacy = getattr(self, "invoke", None)
-        if not callable(legacy):
-            raise _safe_error(UnsupportedFeatureError,
-                "Tool 必须覆盖 process(info)；旧版 invoke(info)仅作兼容"
-            )
-        if inspect.iscoroutinefunction(legacy):
-            return await legacy(info)
-        # A blocking legacy invoke must not freeze the run's event loop. It runs
-        # in the attempt's tracked pool so its definition lease is held until the
-        # thread really returns; the deadline still cannot kill the thread.
-        future = submit_blocking(legacy, info)
-        if future is None:
-            result = await asyncio.to_thread(legacy, info)
-        else:
-            result = await asyncio.wrap_future(future)
-        if inspect.isawaitable(result):
-            result = await result
-        return result
+        raise _safe_error(
+            UnsupportedFeatureError,
+            "Tool 必须覆盖 process(info)",
+        )

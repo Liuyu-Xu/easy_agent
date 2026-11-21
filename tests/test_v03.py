@@ -73,7 +73,7 @@ class ConcurrencyProbe(Node):
 
 class V03Tests(unittest.TestCase):
     def test_max_attempts_counts_the_first_attempt_and_retry_is_compatible(self) -> None:
-        graph = Graph(max_attempts=3, input_token_budget=2048)
+        graph = Graph(max_attempts=3)
         graph.node = Identity()
         result = graph([Info("ok")])[0]
         started = graph.logs(run_id=result.run_id, event_type="GraphRunStarted")[0]
@@ -84,12 +84,6 @@ class V03Tests(unittest.TestCase):
         self.assertEqual(
             started["data"]["config"]["public_values"]["nodes.node.base_url"],
             "https://api.deepseek.com",
-        )
-        self.assertEqual(
-            started["data"]["config"]["public_values"][
-                "nodes.node.input_token_budget_status"
-            ],
-            "accepted_not_applied",
         )
         with warnings.catch_warnings(record=True) as recorded:
             warnings.simplefilter("always")

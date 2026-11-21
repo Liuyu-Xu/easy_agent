@@ -36,7 +36,7 @@ class Join(Node):
 
 
 class UpperTool(Tool):
-    def invoke(self, info: Info) -> Info:
+    def process(self, info: Info) -> Info:
         return Info(info.text.upper())
 
 

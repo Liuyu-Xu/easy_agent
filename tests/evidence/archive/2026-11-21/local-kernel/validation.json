@@ -1,0 +1,77 @@
+{
+  "api-round": {
+    "exit_code": 0,
+    "wall_seconds": 27.56,
+    "summary": [
+      "Ran 305 tests in 17.136s",
+      "OK"
+    ],
+    "live_status": "passed",
+    "request_count": 21,
+    "cases": [
+      {
+        "case": "test_01_api",
+        "status": "passed",
+        "request_count": 1
+      },
+      {
+        "case": "one_to_one",
+        "status": "passed",
+        "request_count": 2
+      },
+      {
+        "case": "many_to_one",
+        "status": "passed",
+        "request_count": 3
+      },
+      {
+        "case": "one_to_many",
+        "status": "passed",
+        "request_count": 3
+      },
+      {
+        "case": "many_to_many",
+        "status": "passed",
+        "request_count": 4
+      },
+      {
+        "case": "hub_many_to_many",
+        "status": "passed",
+        "request_count": 5
+      },
+      {
+        "case": "async_json_input",
+        "status": "passed",
+        "request_count": 1
+      },
+      {
+        "case": "internal_function_tool",
+        "status": "passed",
+        "request_count": 2
+      }
+    ],
+    "source_hashes_match": true,
+    "credentials_protected": true,
+    "resources_exited": true
+  },
+  "python313-tests": {
+    "exit_code": 0,
+    "wall_seconds": 14.919,
+    "summary": [
+      "Ran 305 tests in 14.113s",
+      "OK"
+    ]
+  },
+  "sqlite3534-durable-tests": {
+    "exit_code": 0,
+    "wall_seconds": 6.843,
+    "summary": [
+      "Ran 31 tests in 6.059s",
+      "OK"
+    ]
+  },
+  "compatibility": [
+    "before_to_after: passed, stored approval and result verified",
+    "after_direct_to_before: passed, stored approval and result verified"
+  ]
+}

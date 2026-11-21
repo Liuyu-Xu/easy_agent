@@ -12,7 +12,7 @@ import json
 from time import perf_counter
 from typing import Any, Mapping
 
-from .errors import EasyAgentError, InfoError, UnsupportedFeatureError, _safe_error
+from .errors import EasyAgentError, InfoError, UnsupportedFeatureError, _AttemptDeadlineExpired, _safe_error
 from .info import Info, plain_data
 from ._plan import _NodePlan, _ToolDescriptor
 from ._runtime import _RunState
@@ -28,14 +28,14 @@ class _ToolCallMixin:
 
     async def _run_internal_tool(
         self, state: _RunState, node_plan: "_NodePlan", execution_id: str,
-        attempt: int, call: Mapping[str, Any],
+        attempt: int, deadline: float, call: Mapping[str, Any],
     ) -> str:
         """Execute one model-requested tool as a sub-activity of the attempt."""
 
-        name = call.get("name")
-        call_id = call.get("id")
+        function = call["function"]
+        name, call_id = function["name"], call["id"]
         started = perf_counter()
-        self._event_store.append(
+        state.events.append(
             state.run_id, "ToolCallStarted", category="node",
             span_id=execution_id, node_id=node_plan.node_id,
             node_execution_id=execution_id, attempt=attempt,
@@ -50,26 +50,15 @@ class _ToolCallMixin:
                 state, node_plan, execution_id, attempt, call_id, name,
                 started, "unknown_tool",
             )
-        # Admission problems (permission, side effect) abort the attempt;
-        # they are not recoverable by the model.
-        self._check_tool_admission(descriptor, node_plan.name)
         try:
-            arguments = self._parse_tool_arguments(call.get("arguments"))
+            arguments = self._parse_tool_arguments(function["arguments"])
+            value = await self._invoke_tool(state, descriptor, arguments, execution_id, attempt, deadline)
         except _ToolArgumentError:
             return self._tool_failure(
                 state, node_plan, execution_id, attempt, call_id, name,
                 started, "invalid_arguments",
             )
-        try:
-            value = await self._invoke_tool(state, descriptor, arguments, execution_id, attempt)
-        except asyncio.CancelledError:
-            raise
-        except _ToolArgumentError:
-            return self._tool_failure(
-                state, node_plan, execution_id, attempt, call_id, name,
-                started, "invalid_arguments",
-            )
-        except EasyAgentError:
+        except (EasyAgentError, _AttemptDeadlineExpired):
             raise
         except Exception:
             return self._tool_failure(
@@ -87,7 +76,7 @@ class _ToolCallMixin:
                 state, node_plan, execution_id, attempt, call_id, name,
                 started, "unserializable_result",
             )
-        self._event_store.append(
+        state.events.append(
             state.run_id, "ToolCallFinished", category="node",
             span_id=execution_id, node_id=node_plan.node_id,
             node_execution_id=execution_id, attempt=attempt,
@@ -101,7 +90,7 @@ class _ToolCallMixin:
         self, state: _RunState, node_plan: "_NodePlan", execution_id: str,
         attempt: int, call_id: Any, name: Any, started: float, reason: str,
     ) -> str:
-        self._event_store.append(
+        state.events.append(
             state.run_id, "ToolCallFailed", category="node",
             span_id=execution_id, node_id=node_plan.node_id,
             node_execution_id=execution_id, attempt=attempt,
@@ -122,7 +111,7 @@ class _ToolCallMixin:
 
     async def _invoke_tool(
         self, state: _RunState, descriptor: "_ToolDescriptor",
-        arguments: dict[str, Any], execution_id: str, attempt: int,
+        arguments: dict[str, Any], execution_id: str, attempt: int, deadline: float,
     ) -> Any:
         target = descriptor.callable
         if descriptor.kind == "tool":
@@ -144,6 +133,8 @@ class _ToolCallMixin:
                    for name, value in arguments.items()):
                 raise _ToolArgumentError()
             args, kwargs = (), arguments
+        await state.consume_tool_call()
+        self._check_deadline(deadline)
         if inspect.iscoroutinefunction(target):
             value = await target(*args, **kwargs)
         else:

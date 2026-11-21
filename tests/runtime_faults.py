@@ -75,9 +75,9 @@ async def timeout_log_failure(directory, fail_log):
             return await super().get()
 
     class InspectGraph(Graph):
-        async def _run_plan(self, plan, initial_info, run_id, state):
+        async def _run_plan(self, state):
             state.completions = HeldQueue()
-            return await super()._run_plan(plan, initial_info, run_id, state)
+            return await super()._run_plan(state)
 
         async def _execute_item(self, state, item):
             if item.node_id == self.slow.id:

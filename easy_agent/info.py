@@ -22,7 +22,13 @@ class FrozenDict(Mapping[str, Any]):
     __slots__ = ("_lookup",)
 
     def __init__(self, items: tuple[tuple[str, Any], ...]) -> None:
-        self._lookup = dict(items)
+        object.__setattr__(self, "_lookup", MappingProxyType(dict(items)))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("Info 数据是不可变对象")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("Info 数据是不可变对象")
 
     def __getitem__(self, key: str) -> Any:
         return self._lookup[key]
@@ -34,7 +40,7 @@ class FrozenDict(Mapping[str, Any]):
         return len(self._lookup)
 
     def __repr__(self) -> str:
-        return repr(self._lookup)
+        return str(self._lookup)
 
 
 def _freeze(value: Any, path: str = "data") -> Any:
@@ -103,9 +109,13 @@ class Info(Generic[T]):
         schema_version: str | None = None,
         labels: Mapping[str, str] | None = None,
     ) -> None:
+        self._initialize(_freeze(data), schema_id, schema_version, labels)
+
+    def _initialize(self, data, schema_id, schema_version, labels, *, digest=None, identity=None) -> None:
+        info_id, created_at = identity if identity is not None else (uuid4().hex, datetime.now(timezone.utc))
         object.__setattr__(self, "_sealed", False)
-        object.__setattr__(self, "_data", _freeze(data))
-        object.__setattr__(self, "_id", uuid4().hex)
+        object.__setattr__(self, "_data", data)
+        object.__setattr__(self, "_id", info_id)
         object.__setattr__(self, "_schema_id", schema_id)
         object.__setattr__(self, "_schema_version", schema_version)
         object.__setattr__(self, "_parent_ids", ())
@@ -113,8 +123,8 @@ class Info(Generic[T]):
         object.__setattr__(self, "_run_id", None)
         object.__setattr__(self, "_producer_node_id", None)
         object.__setattr__(self, "_producer_execution_id", None)
-        object.__setattr__(self, "_created_at", datetime.now(timezone.utc))
-        object.__setattr__(self, "_content_hash", _hash_data(self._data))
+        object.__setattr__(self, "_created_at", created_at)
+        object.__setattr__(self, "_content_hash", _hash_data(data) if digest is None else digest)
         object.__setattr__(self, "_labels", MappingProxyType(dict(labels or {})))
         object.__setattr__(self, "_sealed", True)
 
@@ -133,21 +143,39 @@ class Info(Generic[T]):
         labels: Mapping[str, str] | None,
         parent_ids: tuple[str, ...],
         origin_kind: str,
-        run_id: str,
+        run_id: str | None,
         producer_node_id: str | None,
         producer_execution_id: str | None,
     ) -> "Info[Any]":
-        item = cls(
-            _thaw(data),
-            schema_id=schema_id,
-            schema_version=schema_version,
-            labels=labels,
+        item = object.__new__(cls)
+        if type(data) is Info:
+            item._initialize(data.data, schema_id, schema_version, labels, digest=data.content_hash)
+        else:
+            payload = data.data if isinstance(data, Info) else data
+            item._initialize(_freeze(payload), schema_id, schema_version, labels)
+        item._set_origin(parent_ids, origin_kind, run_id, producer_node_id, producer_execution_id)
+        return item
+
+    def _set_origin(self, parent_ids, origin_kind, run_id, producer_node_id, producer_execution_id) -> None:
+        object.__setattr__(self, "_parent_ids", parent_ids)
+        object.__setattr__(self, "_origin_kind", origin_kind)
+        object.__setattr__(self, "_run_id", run_id)
+        object.__setattr__(self, "_producer_node_id", producer_node_id)
+        object.__setattr__(self, "_producer_execution_id", producer_execution_id)
+
+    @classmethod
+    def _from_checkpoint(cls, snapshot: Mapping[str, Any]) -> Info[Any]:
+        item = object.__new__(cls)
+        item._initialize(
+            _freeze(snapshot["data"]), snapshot["schema_id"], snapshot["schema_version"], snapshot["labels"],
+            identity=(snapshot["id"], datetime.fromisoformat(snapshot["created_at"])),
         )
-        object.__setattr__(item, "_parent_ids", tuple(parent_ids))
-        object.__setattr__(item, "_origin_kind", origin_kind)
-        object.__setattr__(item, "_run_id", run_id)
-        object.__setattr__(item, "_producer_node_id", producer_node_id)
-        object.__setattr__(item, "_producer_execution_id", producer_execution_id)
+        if item.content_hash != snapshot["content_hash"]:
+            raise _safe_error(InfoError, "检查点中的 Info 内容哈希不一致")
+        item._set_origin(
+            tuple(snapshot["parent_ids"]), snapshot["origin_kind"], snapshot["run_id"],
+            snapshot["producer_node_id"], snapshot["producer_execution_id"],
+        )
         return item
 
     @property
