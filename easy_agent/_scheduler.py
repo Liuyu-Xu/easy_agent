@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import Future, wait
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from contextlib import suppress
 from dataclasses import replace
 from functools import partial
 from heapq import heappop, heappush
-import inspect
+from inspect import isawaitable
 from random import uniform
 from time import perf_counter, sleep, time
 from typing import Any
@@ -19,11 +19,12 @@ from .errors import (
     NodeExecutionError, NodeTimeoutError, UnsupportedFeatureError, _safe_error,
 )
 from .info import Info, plain_data
-from .node import Node
+from .node import Node, _is_async_callable
 from ._api import ModelAttempt, bind_model_attempt
 from ._definition import DEFINITION_LOCK
 from ._plan import _NodePlan
-from ._runtime import _ApprovalWait, _Outcome, _Retry, _RunState, _WorkItem
+from ._runtime import _ApprovalWait, _Outcome, _Retry, _RunState, _WorkItem, _on_sync_loop
+from ._schema import _BUILTIN_SCHEMAS, _SchemaMixin
 from ._workers import _workers
 
 
@@ -68,17 +69,15 @@ class _SchedulerMixin:
     def _execute_item_sync(self, state, item, node, checkpoint):
         execution_id = item.execution_id or uuid4().hex
         started, timeout, deadline, event_id = self._start_attempt(state, item, node, execution_id, item.attempt)
-        if node.inline:
-            deadline = float("inf")
         try:
-            if self._claim_attempt(state, node, execution_id, checkpoint is not None):
+            if self._claim_attempt(state, node, item, execution_id, checkpoint is not None):
                 checkpoint()
             if checkpoint is None and not node.replay_safe and not node.is_tool:
                 state.events.flush(state.run_id)
             self._validate_schema(item.info, node.input_schema, "输入", state.run_id)
             self._check_deadline(deadline)
             if node.approval is not None:
-                result = Info({"decision": item.decision, "input": plain_data(item.info)})
+                result = Info._from_fields((("decision", item.decision), ("input", item.info)))
             else:
                 if node.is_tool:
                     state.reserve_tool_calls()
@@ -90,10 +89,14 @@ class _SchedulerMixin:
                     future = self._register_blocking_future(
                         state, _workers.submit(node.process, item.info), execution_id=execution_id, attempt=item.attempt,
                     )
-                    if not wait((future,), timeout=max(0, deadline - perf_counter())).done:
-                        future.cancel()
-                        raise _AttemptDeadlineExpired()
-                    result = future.result()
+                    try:
+                        result = future.result(timeout=max(0.0, deadline - perf_counter()))
+                    except FutureTimeoutError:
+                        if not future.done():
+                            future.cancel()
+                            raise _AttemptDeadlineExpired() from None
+                        # The callback itself can raise TimeoutError.
+                        result = future.result()
             self._check_deadline(deadline)
             if not isinstance(result, Info):
                 raise _safe_error(NodeExecutionError, f"节点 {node.name} 的 process() 必须返回 Info", run_id=state.run_id)
@@ -113,6 +116,7 @@ class _SchedulerMixin:
         ready = state.ready
         task_nodes: dict[asyncio.Task, str] = {}
         active_by_node: dict[str, int] = {}
+        state.inline_on_loop = self._inline_replay_safe and _on_sync_loop()
         run_limit = 1 if self._execution == "sequential" else plan.config.max_concurrency
         draining_for_approval = False
 
@@ -120,15 +124,17 @@ class _SchedulerMixin:
             state.completion_sequence += 1
             state.completions.put_nowait((state.completion_sequence, task))
 
-        watchdog = asyncio.create_task(self._stall_watchdog(state))
+        watchdog = asyncio.create_task(self._stall_watchdog(state)) if state.trace_enabled else None
         try:
             while ready or task_nodes or state.delayed:
                 self._release_delayed(state)
                 slots = run_limit - len(task_nodes)
-                if not draining_for_approval and plan.priority is not None and len(ready) > slots > 0:
+                if (not draining_for_approval and plan.priority is not None and state.ready_needs_order
+                        and len(ready) > slots > 0):
                     ordered = sorted(ready, key=lambda item: plan.priority[item.node_id], reverse=True)
                     ready.clear()
                     ready.extend(ordered)
+                    state.ready_needs_order = False
                 queued = len(ready)
                 for _ in range(queued):
                     if len(task_nodes) >= run_limit:
@@ -138,13 +144,14 @@ class _SchedulerMixin:
                     node_limit = node_plan.max_parallelism or plan.config.max_concurrency
                     active = active_by_node.get(item.node_id, 0)
                     if active >= node_limit:
-                        ready.append(item)
+                        state.enqueue(node_plan, item)
                         continue
                     if state.save_checkpoint is not None:
                         item = replace(item, execution_id=item.execution_id or uuid4().hex)
                         if node_plan.approval is not None and item.decision is None:
                             if task_nodes:
                                 ready.appendleft(item)
+                                state.ready_needs_order = True
                                 draining_for_approval = True
                                 break
                             self._set_approval_wait(state, node_plan, item)
@@ -254,8 +261,8 @@ class _SchedulerMixin:
         started_at, timeout, deadline, event_id = self._start_attempt(state, item, node_plan, execution_id, attempt)
         business: asyncio.Task | None = None
         try:
-            if self._claim_attempt(state, node_plan, execution_id, state.save_checkpoint is not None):
-                await state.checkpoint()
+            if self._claim_attempt(state, node_plan, item, execution_id, state.save_checkpoint is not None):
+                await state.confirm_checkpoint()
             if state.status != "RUNNING":
                 raise state.terminal_error or asyncio.CancelledError()
             if state.save_checkpoint is None and not node_plan.replay_safe and (
@@ -273,11 +280,13 @@ class _SchedulerMixin:
                     )
                 self._check_deadline(deadline)
                 if node_plan.approval is not None:
-                    return Info({"decision": item.decision, "input": plain_data(item.info)})
+                    return Info._from_fields((("decision", item.decision), ("input", item.info)))
                 if node_plan.is_tool:
                     await state.consume_tool_call()
                     self._check_deadline(deadline)
                 if not node_plan.async_process:
+                    if node_plan.inline and state.inline_on_loop:
+                        return node_plan.process(item.info)
                     return await self._call_blocking(
                         state, execution_id, attempt, deadline, node_plan.process, item.info,
                     )
@@ -344,7 +353,7 @@ class _SchedulerMixin:
                 state.owned_tasks.discard(business)
 
     def _start_attempt(self, state, item, node_plan, execution_id, attempt):
-        if attempt == 1:
+        if attempt == 1 and state.trace_enabled:
             for event in ("NodeReady", "NodeQueued"):
                 state.events.append(
                     state.run_id, event, category="node", span_id=execution_id,
@@ -359,6 +368,8 @@ class _SchedulerMixin:
         timeout = node_plan.effective_config["timeout"]
         deadline = started_at + float(timeout)
         state.active_attempts.add(execution_id)
+        if not state.trace_enabled:
+            return started_at, timeout, deadline, None
         started = state.events.append(
             state.run_id, "NodeAttemptStarted", category="node",
             span_id=execution_id, node_id=item.node_id,
@@ -368,11 +379,17 @@ class _SchedulerMixin:
         )
         return started_at, timeout, deadline, started["event_id"]
 
-    def _claim_attempt(self, state, node_plan, execution_id, durable):
+    def _claim_attempt(self, state, node_plan, item, execution_id, durable):
         state.consume_step()
         if durable:
             state.claimed[execution_id] = state.admitted.pop(execution_id)
-            combines_reservation = node_plan.input_schema is None and (
+            schema = node_plan.input_schema
+            local_schema = schema is None or (
+                type(item.info) is Info and type(schema) is type and schema in _BUILTIN_SCHEMAS
+                and getattr(self._validate_schema, "__func__", None) is _SchemaMixin._validate_schema
+                and getattr(self._check_schema, "__func__", None) is _SchemaMixin._check_schema
+            )
+            combines_reservation = local_schema and (
                 node_plan.approval is not None or node_plan.is_tool
                 or getattr(node_plan.process, "__func__", None) is Node.process
             )
@@ -505,14 +522,16 @@ class _SchedulerMixin:
         return results
 
     async def _run_map(self, state, execution_id, attempt, deadline, mapper, limit, info):
+        async_mapper = _is_async_callable(mapper)
+
         async def execute(value):
             self._check_deadline(deadline)
             item = Info(value)
-            if inspect.iscoroutinefunction(mapper):
+            if async_mapper:
                 result = await mapper(item)
             else:
                 result = await self._call_blocking(state, execution_id, attempt, deadline, mapper, item)
-                if inspect.isawaitable(result):
+                if isawaitable(result):
                     result = await result
             self._check_deadline(deadline)
             if not isinstance(result, Info):
@@ -520,7 +539,7 @@ class _SchedulerMixin:
             return plain_data(result)
 
         return Info(await self._run_subactivities(
-            state, execute, info.data, min(limit, state.plan.config.max_concurrency),
+            state, execute, info.data, min(limit, 1 if self._execution == "sequential" else state.plan.config.max_concurrency),
         ))
 
 
@@ -590,6 +609,9 @@ class _SchedulerMixin:
             )
             raise error from None
         output, item = outcome.output, outcome.item
+        if not state.trace_enabled:
+            state.active_attempts.remove(outcome.node_execution_id)
+            return outcome
         if output is not item.info and state.events.enabled:
             state.events.append(
                 state.run_id, "InfoProduced", category="node",
@@ -607,7 +629,11 @@ class _SchedulerMixin:
                   "completion_sequence": sequence},
         )
         state.active_attempts.remove(outcome.node_execution_id)
-        return replace(outcome, event_id=succeeded["event_id"])
+        event_id = succeeded["event_id"]
+        if event_id == outcome.event_id:
+            return outcome
+        return _Outcome(item, outcome.node_plan, output, outcome.node_execution_id, event_id,
+                        outcome.attempt, outcome.started_at, outcome.deadline)
 
     def _enter_terminal(self, state: _RunState, status: str, error: BaseException | None = None) -> None:
         if state.status == "RUNNING":
@@ -670,4 +696,5 @@ class _SchedulerMixin:
         if state.delayed:
             now = perf_counter()
             while state.delayed and state.delayed[0].ready_at <= now:
-                state.ready.append(heappop(state.delayed).item)
+                item = heappop(state.delayed).item
+                state.enqueue(state.plan.nodes[item.node_id], item)

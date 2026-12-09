@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from functools import cached_property
 import inspect
-from types import UnionType
+from types import MappingProxyType, UnionType
 from typing import Any, Mapping, NamedTuple, TYPE_CHECKING, Union, get_args, get_origin, get_type_hints
 
 from .config import ConfigSnapshot
@@ -43,6 +44,22 @@ def _topological_order(successors):
             if remaining[target] == 0:
                 ready.append(target)
     return ordered
+
+
+def _critical_path_priority(order, nodes, declarations):
+    ranks = {}
+    for node_id in reversed(order):
+        node = nodes[node_id]
+        if node.relay:
+            cost = 0
+        elif node.is_tool:
+            cost = 3
+        elif node.approval is None and getattr(declarations[node_id].process, "__func__", None) is Node.process:
+            cost = 8
+        else:
+            cost = 1
+        ranks[node_id] = cost + max((ranks[target] for target in node.targets if target is not None), default=0)
+    return MappingProxyType(ranks) if len(set(ranks.values())) > 1 else None
 
 
 @dataclass(frozen=True)
@@ -209,6 +226,10 @@ class _Plan:
     declarations: Mapping[str, Node]
     conditional: bool = False
     priority: Mapping[str, int] | None = None
+
+    @cached_property
+    def has_approval(self) -> bool:
+        return any(node.approval is not None for node in self.nodes.values())
 
 
 @dataclass(frozen=True)

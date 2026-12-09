@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -140,10 +141,50 @@ def _client(*, trust_env: bool = False) -> httpx.AsyncClient:
     )
 
 
+def _cleanup_task(coroutine):
+    task = asyncio.create_task(coroutine)
+    task._easy_agent_cleanup = True
+    return task
+
+
+async def _await_cleanup(coroutine):
+    task = _cleanup_task(coroutine)
+    cancelled = False
+    while True:
+        try:
+            await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError()
+
+
+@dataclass
+class _ClientEntry:
+    client: httpx.AsyncClient
+    stack: AsyncExitStack
+    users: int = 0
+
+
+async def _open_client(trust_env):
+    client = _client(trust_env=True) if trust_env else _client()
+    stack = AsyncExitStack()
+    try:
+        await stack.enter_async_context(client)
+    except BaseException:
+        await _await_cleanup(client.aclose())
+        raise
+    return _ClientEntry(client, stack)
+
+
 class _ModelClients:
+    _max_cached_clients = 16
+
     def __init__(self):
-        self._clients = {}
-        self._stack = AsyncExitStack()
+        self._clients = OrderedDict()
         self._lock = asyncio.Lock()
         self._idle = asyncio.Event()
         self._idle.set()
@@ -163,19 +204,39 @@ class _ModelClients:
         if not self._leases:
             self._idle.set()
 
-    async def get(self, key, *, trust_env=False):
+    @asynccontextmanager
+    async def borrow(self, key, *, trust_env=False):
         async with self._lock:
-            client = self._clients.get(key)
-            if client is None:
-                client = await self._stack.enter_async_context(_client(trust_env=True) if trust_env else _client())
-                self._clients[key] = client
-            return client
+            entry = self._clients.get(key)
+            if entry is None:
+                if len(self._clients) >= self._max_cached_clients:
+                    idle_key = next((account for account, cached in self._clients.items() if cached.users == 0), None)
+                    if idle_key is not None:
+                        idle = self._clients.pop(idle_key)
+                        await _await_cleanup(idle.stack.aclose())
+                if len(self._clients) < self._max_cached_clients:
+                    entry = self._clients[key] = await _open_client(trust_env)
+            if entry is not None:
+                self._clients.move_to_end(key)
+                entry.users += 1
+        if entry is None:
+            entry = await _open_client(trust_env)
+            try:
+                yield entry.client
+            finally:
+                await _await_cleanup(entry.stack.aclose())
+        else:
+            try:
+                yield entry.client
+            finally:
+                entry.users -= 1
 
     async def close(self):
         self._closing = True
         await self._idle.wait()
-        async with self._lock:
-            await self._stack.aclose()
+        async with self._lock, AsyncExitStack() as cleanup:
+            for entry in self._clients.values():
+                cleanup.push_async_callback(entry.stack.aclose)
             self._clients.clear()
 
 
@@ -196,7 +257,7 @@ class _ModelClientScope:
     async def close(self):
         self.closing = True
         if self.pool is not None:
-            await self.pool.close()
+            await _await_cleanup(self.pool.close())
 
 
 @asynccontextmanager
@@ -212,7 +273,7 @@ async def _amodel_session(graph_id):
         yield
     finally:
         _CLIENT_POOLS.reset(token)
-        await asyncio.shield(asyncio.create_task(scope.close()))
+        await scope.close()
 
 
 def _clients_for(graph_id):
@@ -336,41 +397,41 @@ async def _post(context: ModelAttempt, url: str, body: dict[str, Any]):
         trust_env = context.config.get("trust_env", False)
         fingerprint = sha256(context.api_key.encode("utf-8")).digest()
         account = context.config.get("_secret_id"), fingerprint, url, trust_env
-        client = await context.clients().get(account, trust_env=trust_env)
-        remaining = context.deadline - perf_counter()
-        if remaining <= 0:
-            raise _AttemptDeadlineExpired()
-        async with client.stream(
-            "POST", url, json=body,
-            headers={"Authorization": "Bearer " + context.api_key, "Accept-Encoding": "identity"},
-            timeout=remaining,
-        ) as response:
-            if response.status_code != 200:
-                return httpx.Response(response.status_code)
-            if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
-                raise _failure("模型响应采用了未请求的内容编码")
-            chunks = _bounded_chunks(response, context.deadline)
-            if stream:
-                if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/event-stream":
-                    raise _failure("模型响应不是 SSE 流")
-                emit = _token_stream(context.run_id)
-                round_index = len([message for message in body["messages"] if message["role"] == "assistant"]) + 1
+        async with context.clients().borrow(account, trust_env=trust_env) as client:
+            remaining = context.deadline - perf_counter()
+            if remaining <= 0:
+                raise _AttemptDeadlineExpired()
+            async with client.stream(
+                "POST", url, json=body,
+                headers={"Authorization": "Bearer " + context.api_key, "Accept-Encoding": "identity"},
+                timeout=remaining,
+            ) as response:
+                if response.status_code != 200:
+                    return httpx.Response(response.status_code)
+                if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                    raise _failure("模型响应采用了未请求的内容编码")
+                chunks = _bounded_chunks(response, context.deadline)
+                if stream:
+                    if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/event-stream":
+                        raise _failure("模型响应不是 SSE 流")
+                    emit = _token_stream(context.run_id)
+                    round_index = len([message for message in body["messages"] if message["role"] == "assistant"]) + 1
 
-                async def delta(text):
-                    if not context.is_running():
-                        raise asyncio.CancelledError()
-                    if emit is not None:
-                        await emit(context.node_id, context.node_execution_id, context.attempt, round_index, text)
+                    async def delta(text):
+                        if not context.is_running():
+                            raise asyncio.CancelledError()
+                        if emit is not None:
+                            await emit(context.node_id, context.node_execution_id, context.attempt, round_index, text)
 
-                try:
-                    payload = await _read_chat_sse(chunks, delta)
-                except (ValueError, TypeError, RecursionError):
-                    raise _failure("模型 SSE 响应无效或中途结束") from None
-                return httpx.Response(200, json=payload)
-            payload = bytearray()
-            async for chunk in chunks:
-                payload.extend(chunk)
-            return httpx.Response(200, content=bytes(payload))
+                    try:
+                        payload = await _read_chat_sse(chunks, delta)
+                    except (ValueError, TypeError, RecursionError):
+                        raise _failure("模型 SSE 响应无效或中途结束") from None
+                    return httpx.Response(200, json=payload)
+                payload = bytearray()
+                async for chunk in chunks:
+                    payload.extend(chunk)
+                return httpx.Response(200, content=bytes(payload))
     except httpx.TimeoutException:
         if perf_counter() >= context.deadline:
             raise _AttemptDeadlineExpired() from None

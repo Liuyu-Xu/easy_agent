@@ -7,7 +7,6 @@ from collections.abc import Iterable
 from contextlib import ExitStack, aclosing, closing, contextmanager
 from functools import partial
 from hashlib import sha256
-import inspect
 import json
 import os
 from pathlib import Path
@@ -19,20 +18,23 @@ from .errors import EasyAgentError, GraphValidationError, OwnershipError, Permis
 from .events import EventStore
 from .graph_node import GraphNode, build_graph_node, iter_leaf_declarations
 from .info import Info
-from .node import Node
+from .node import Node, _is_async_callable
 from .run_store import ApprovalDecision, RunStatus, RunStore
 from .tools import Tool
-from ._compiled import _CompiledGraph
+from ._compiled import _CompiledGraph, _function_tool_state
 from ._compiler import _CompilerMixin
 from ._definition import DEFINITION_LOCK, definition_view
 from ._durable import (
-    _require_store, advance_fork, advance_fork_sync, afork_run, fork_run, resume_run, resume_run_sync,
+    _check_fork, _require_store, advance_fork, advance_fork_sync, afork_run, fork_run, resume_run, resume_run_sync,
     run_new, run_new_sync, start_run,
 )
 from ._graph_definition import _GraphDefinitionMixin
 from ._plan import _EndRef, _Plan
 from ._routing import _RoutingMixin
-from ._runtime import _ModelSession, _RunState, _SyncLoop, _seed_initial_work, _sync_model_driver, _sync_model_runner
+from ._runtime import (
+    _ModelSession, _RunState, _SyncLoop, _seed_initial_work, _sync_model_driver, _sync_model_runner,
+    _in_sync_loop, _validate_inputs,
+)
 from ._scheduler import _SchedulerMixin
 from ._schema import _BUILTIN_SCHEMAS, _SchemaMixin
 from ._stream import _astream, _attach_stream
@@ -89,6 +91,8 @@ class Graph(_GraphDefinitionMixin, _CompilerMixin, _SchedulerMixin, _RoutingMixi
             raise TypeError("inline_replay_safe 必须是 bool")
         if inline_replay_safe and timeout is not None:
             raise ValueError("inline_replay_safe 不能与 Graph timeout 同时启用")
+        if inline_replay_safe and execution == "async":
+            raise ValueError("inline_replay_safe 仅适用于 sequential 执行")
         resolved_max_attempts = _resolve_attempts(max_attempts, retry, default=3)
         declared_defaults = (
             ("provider", provider), ("model", model), ("base_url", base_url),
@@ -130,6 +134,9 @@ class Graph(_GraphDefinitionMixin, _CompilerMixin, _SchedulerMixin, _RoutingMixi
         object.__setattr__(self, "_topology_cache", None)
         object.__setattr__(self, "_local_topology_cache", None)
         object.__setattr__(self, "_plan_cache", {})
+        object.__setattr__(self, "_plan_cache_stamp", None)
+        object.__setattr__(self, "_tool_declarations_cache", None)
+        object.__setattr__(self, "_native_support_cache", None)
         object.__setattr__(self, "_plan_inputs", None)
         object.__setattr__(self, "_env_cache", {})
         object.__setattr__(self, "_definition_generation", object())
@@ -205,7 +212,7 @@ class Graph(_GraphDefinitionMixin, _CompilerMixin, _SchedulerMixin, _RoutingMixi
         tools = tuple(
             (plan.nodes[node_id].name, node, scopes.get(node_id), tool,
              tool.tool_name if isinstance(tool, Tool) else tool.__name__,
-             tool._declaration_state() if isinstance(tool, Tool) else None)
+             tool._declaration_state() if isinstance(tool, Tool) else _function_tool_state(tool))
             for node_id, node in plan.declarations.items() for tool in node.tools
         )
         return _CompiledGraph(self, plan, self._definition_generation, tools, self._supports_native())
@@ -225,8 +232,10 @@ class Graph(_GraphDefinitionMixin, _CompilerMixin, _SchedulerMixin, _RoutingMixi
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            driver = store._run_sync if isinstance(store, RunStore) else asyncio.run
-            return self._sync_entry(self.aresume_run, partial(resume_run_sync, self), _sync_model_driver(self.id, driver),
+            _require_store(store, self._revision)
+            if decision is not None and not isinstance(decision, ApprovalDecision):
+                raise TypeError("decision 必须是 ApprovalDecision")
+            return self._sync_entry(self.aresume_run, partial(resume_run_sync, self), _sync_model_driver(self.id, store._run_sync),
                                     run_id, store=store, decision=decision)
         raise RuntimeError("检测到正在运行的异步事件循环；请使用 await graph.aresume_run(...)")
 
@@ -246,8 +255,8 @@ class Graph(_GraphDefinitionMixin, _CompilerMixin, _SchedulerMixin, _RoutingMixi
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            driver = store._run_sync if isinstance(store, RunStore) else asyncio.run
-            return self._sync_entry(self._advance_fork, partial(advance_fork_sync, self), _sync_model_driver(self.id, driver),
+            _check_fork(self, store, checkpoint_id, new_input)
+            return self._sync_entry(self._advance_fork, partial(advance_fork_sync, self), _sync_model_driver(self.id, store._run_sync),
                                     run_id, checkpoint_id, store, new_input)
         raise RuntimeError("检测到正在运行的异步事件循环；请使用 await graph.afork_run(...)")
 
@@ -279,6 +288,8 @@ class Graph(_GraphDefinitionMixin, _CompilerMixin, _SchedulerMixin, _RoutingMixi
         try:
             asyncio.get_running_loop()
         except RuntimeError:
+            if type(self) is Graph:
+                _validate_inputs(inputs)
             driver = store._run_sync if isinstance(store, RunStore) else asyncio.run
             return self._sync_entry(
                 self.arun, self._run_sync_native, _sync_model_driver(self.id, driver), inputs,
@@ -329,18 +340,23 @@ class Graph(_GraphDefinitionMixin, _CompilerMixin, _SchedulerMixin, _RoutingMixi
                 } and self._supports_native()
                 if synchronous:
                     lease.enter_context(self._run_scope())
-            return native(*args, **kwargs) if synchronous else driver(entry(*args, **kwargs))
+            if synchronous:
+                return native(*args, **kwargs)
+            coroutine = entry(*args, **kwargs)
+            return driver(_in_sync_loop(coroutine) if self._inline_replay_safe else coroutine)
 
     def _supports_native(self):
-        return type(self) is Graph and self._execution == "sequential" and all(
-            (node._approval_spec is not None or not inspect.iscoroutinefunction(node.process))
-            and node.input_schema in _BUILTIN_SCHEMAS and node.output_schema in _BUILTIN_SCHEMAS
-            for node in iter_leaf_declarations(self)
-        )
+        supported = self._native_support_cache
+        if supported is None:
+            supported = type(self) is Graph and self._execution == "sequential" and all(
+                (node._approval_spec is not None or not _is_async_callable(node.process))
+                and node.input_schema in _BUILTIN_SCHEMAS and node.output_schema in _BUILTIN_SCHEMAS
+                for node in iter_leaf_declarations(self)
+            )
+            object.__setattr__(self, "_native_support_cache", supported)
+        return supported
 
     def _run_sync_native(self, inputs, *, store=None, **options):
-        if not isinstance(inputs, list) or any(not isinstance(info, Info) for info in inputs):
-            raise TypeError("Graph 输入必须是 Info 列表")
         initial, run_id = tuple(inputs), None
         try:
             if store is not None:
@@ -365,8 +381,7 @@ class Graph(_GraphDefinitionMixin, _CompilerMixin, _SchedulerMixin, _RoutingMixi
         max_tool_calls: int | None = None,
     ) -> list[Info[Any]] | RunStatus:
         """Execute asynchronously through the same ordered boundary protocol."""
-        if not isinstance(inputs, list) or any(not isinstance(info, Info) for info in inputs):
-            raise TypeError("Graph 输入必须是 Info 列表")
+        _validate_inputs(inputs)
         if store is not None and not isinstance(store, RunStore):
             raise TypeError("store 必须是 RunStore")
         initial = tuple(inputs)
@@ -428,7 +443,7 @@ class Graph(_GraphDefinitionMixin, _CompilerMixin, _SchedulerMixin, _RoutingMixi
                 if len(inputs) != len(plan.start_slots):
                     raise _safe_error(GraphValidationError,
                         f"输入数量 {len(inputs)} 与入口数量 {len(plan.start_slots)} 不匹配")
-                if any(node.approval is not None for node in plan.nodes.values()):
+                if plan.has_approval:
                     raise _safe_error(UnsupportedFeatureError, "审批节点须通过持久化入口运行", run_id=run_id)
                 self._log_run_started(
                     plan, run_id, inputs, self._event_store,
@@ -439,12 +454,11 @@ class Graph(_GraphDefinitionMixin, _CompilerMixin, _SchedulerMixin, _RoutingMixi
                 self._drain_relays(state)
                 yield state
                 state.status = "SUCCEEDED"
-                self._event_store.append(
-                    run_id,
-                    "GraphRunSucceeded",
-                    info_ids=[info.id for info in state.outputs],
-                    data=state.budget_counts(),
-                )
+                if self._event_store.enabled:
+                    self._event_store.append(
+                        run_id, "GraphRunSucceeded", info_ids=[info.id for info in state.outputs],
+                        data=state.budget_counts(),
+                    )
             except asyncio.CancelledError:
                 if state is None or not state.terminal_logged:
                     self._event_store.append(

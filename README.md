@@ -85,8 +85,8 @@ flowchart LR
 2. **原生同步快路径**：纯同步顺序图直接运行在调用线程，**不创建 asyncio 事件循环**；支持 `graph.compile()` 冻结内存执行计划、`inline_replay_safe=True` 纯计算直调，以及 `audit="jsonl" | "memory" | "off"` 三档审计开销控制。
 3. **高效局部调度与连接复用**：
    - 异步 DAG 的后继节点只等待自身前驱完成（而非等待整层超步屏障），并可选 `schedule="critical_path"` 按关键路径优先调度。
-   - `with graph.model_session():` / `async with graph.model_session():` 跨运行复用 HTTP 连接池；`with RunStore(path) as store:` 复用 SQLite 连接与写入线程。
-   - `RunStore` 支持可重放节点检查点合并、宽图增量检查点（首尾完整锚点 + 中间差分）、可选 `codec="msgpack"` 与 `snapshot_compression_threshold` 压缩，以及基于单文件 OS 字节区段锁的同机并发互斥。
+   - `with graph.model_session():` 和 `async with graph.model_session():` 跨运行复用 HTTP 连接池。`with RunStore(path) as store:` 和 `async with store.asession():` 可同时复用 SQLite 写入线程与连接。
+   - `RunStore` 支持可重放节点合并提交和带完整锚点的有界差分检查点。可选 `codec="msgpack"`，并可分别为检查点和 Info 载荷设置压缩阈值。
 
 ### 2.3 安全：默认最小权限、密钥零泄漏、硬预算与强校验
 
@@ -149,7 +149,7 @@ flowchart TB
 
 ### 3.3 同条件实测性能数据
 
-所有数据均来自本仓库同机实测归档（Windows，Intel Core Ultra 7 356H，Python 3.10.20，LangGraph 1.2.24，SQLite 检查点插件 3.1.3，预热后交错采样并逐次校验双方业务输出完全一致）。
+下列历史数据来自本仓库同机实测归档（Windows，Intel Core Ultra 7 356H，Python 3.10.20，LangGraph 1.2.24，SQLite 检查点插件 3.1.3，预热后交错采样并逐次校验双方业务输出完全一致）。
 
 #### (1) SQLite 3.53.4 同条件 WAL 基准（S-1042 退款批准，25 次中位数，单位 ms）
 
@@ -261,6 +261,6 @@ print(result.text)
 
 ## 6. 验证基线与文档归档
 
-- **确定性回归**。维护工作区用 Python 3.10 和 3.13 分别通过 361 项测试，覆盖拓扑校验、故障注入、并发取消、超时租约、跨进程文件锁、SQLite 检查点、审批、分叉、旧库兼容、SSE 分片、子图账户隔离和回调快路径。
+- **确定性回归**。维护工作区用 Python 3.10 和 3.13 分别通过 383 项测试，覆盖拓扑校验、故障注入、并发取消、会话资源复用、超时租约、跨进程文件锁、SQLite 检查点、审批、分叉、旧库兼容、SSE 分片、子图账户隔离和回调快路径。
 - **真实模型联合回归**。8 个场景、21 次模型请求全部通过，同时核验了凭据保护、资源退出与源码指纹。
 - 开发测试、基准脚本与原始证据由维护工作区归档。旧版文档可从 Git 历史查看，当前接口和边界见 [GUIDE.md](GUIDE.md)。

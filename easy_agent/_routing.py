@@ -71,8 +71,9 @@ class _RoutingMixin:
 
         if len(node_plan.outgoing) > 1:
             branch_group = uuid4().hex
-        port_infos = {}
+        port_infos = None
         if node_plan.hub_contract is not None:
+            port_infos = {}
             for port, key in zip(node_plan.hub_contract.output_ports, node_plan.hub_contract.output_keys):
                 port_infos[port] = Info._runtime_info(
                     output.data[key], schema_id=None, schema_version=None, labels=None,
@@ -80,13 +81,14 @@ class _RoutingMixin:
                     producer_node_id=node_plan.node_id,
                     producer_execution_id=node_execution_id,
                 )
-            state.events.append(
-                state.run_id, "HubOutputsPrepared", node_id=node_plan.node_id,
-                node_execution_id=node_execution_id,
-                info_ids=[info.id for info in port_infos.values()],
-                data={"parent_info_id": output.id,
-                      "ports": list(node_plan.hub_contract.output_keys)},
-            )
+            if state.trace_enabled:
+                state.events.append(
+                    state.run_id, "HubOutputsPrepared", node_id=node_plan.node_id,
+                    node_execution_id=node_execution_id,
+                    info_ids=[info.id for info in port_infos.values()],
+                    data={"parent_info_id": output.id,
+                          "ports": list(node_plan.hub_contract.output_keys)},
+                )
             for slot in state.plan.end_slots or ():
                 if slot.node_id == node_plan.node_id:
                     state.candidates.append((slot.result_key, port_infos[slot.port]))
@@ -100,7 +102,7 @@ class _RoutingMixin:
                 cause_event_id=event_id,
                 input_port=edge.input, output_port=edge.output,
             )
-        return tuple(port_infos.values())
+        return tuple(port_infos.values()) if port_infos is not None else ()
 
     def _select_route(self, state, node_plan, output, event_id, node_execution_id) -> str | None:
         rule = node_plan.route_rule
@@ -136,6 +138,8 @@ class _RoutingMixin:
                 f"路由字段 {rule.field!r} 没有匹配分支且未设置 default",
                 run_id=state.run_id,
             )
+        if not state.trace_enabled:
+            return target_id  # type: ignore[return-value]
         target_name = "__END__" if target_id is None else state.plan.nodes[target_id].name
         state.events.append(
             state.run_id,
@@ -166,33 +170,34 @@ class _RoutingMixin:
         output_port: str | int | None = None,
     ) -> bool:
         """Deliver an input or skip one edge. Return true if the target is skipped."""
-        delivery_id = uuid4().hex
-        state.reception_sequence += 1
-        source_name = state.plan.nodes[source_id].name
         target_plan = state.plan.nodes[target_id]
-        target_name = target_plan.name
-        delivery = {
-            "source": source_name, "target": target_name, "branch_group": branch_group,
-            "input_port": input_port, "output_port": output_port,
-        }
-        if info is None:
-            received = state.events.append(
-                state.run_id, "BranchSkipped", node_id=target_id, data=delivery,
-                delivery_id=delivery_id, cause_event_id=cause_event_id, fork_group_id=branch_group,
-            )
-        else:
-            requested = state.events.append(
-                state.run_id, "InfoDeliveryRequested", node_id=source_id, info_ids=[info.id],
-                delivery_id=delivery_id, cause_event_id=cause_event_id, fork_group_id=branch_group,
-                data=delivery,
-            )
-            received = state.events.append(
-                state.run_id, "InfoDeliveryReceived", node_id=target_id, info_ids=[info.id],
-                delivery_id=delivery_id, cause_event_id=requested["event_id"], fork_group_id=branch_group,
-                data={**delivery, "reception_sequence": state.reception_sequence},
-            )
-
         join = target_plan.join
+        delivery_id = received_id = None
+        source_name = state.plan.nodes[source_id].name if state.trace_enabled or join is not None else None
+        if state.trace_enabled:
+            delivery_id = uuid4().hex
+            state.reception_sequence += 1
+            delivery = {
+                "source": source_name, "target": target_plan.name, "branch_group": branch_group,
+                "input_port": input_port, "output_port": output_port,
+            }
+            if info is None:
+                received = state.events.append(
+                    state.run_id, "BranchSkipped", node_id=target_id, data=delivery,
+                    delivery_id=delivery_id, cause_event_id=cause_event_id, fork_group_id=branch_group,
+                )
+            else:
+                requested = state.events.append(
+                    state.run_id, "InfoDeliveryRequested", node_id=source_id, info_ids=[info.id],
+                    delivery_id=delivery_id, cause_event_id=cause_event_id, fork_group_id=branch_group,
+                    data=delivery,
+                )
+                received = state.events.append(
+                    state.run_id, "InfoDeliveryReceived", node_id=target_id, info_ids=[info.id],
+                    delivery_id=delivery_id, cause_event_id=requested["event_id"], fork_group_id=branch_group,
+                    data={**delivery, "reception_sequence": state.reception_sequence},
+                )
+            received_id = received["event_id"]
         if join is None:
             if info is not None:
                 state.enqueue(target_plan, _WorkItem(
@@ -200,13 +205,13 @@ class _RoutingMixin:
                     info=info,
                     branch_group=branch_group,
                     delivery_id=delivery_id,
-                    cause_event_id=received["event_id"],
+                    cause_event_id=received_id,
                 ))
             return info is None
 
         return _receive_join_input(
             state, target_plan, input_port if input_port is not None else source_id, info, branch_group,
-            source_name=source_name, delivery_id=delivery_id, cause_event_id=received["event_id"],
+            source_name=source_name, delivery_id=delivery_id, cause_event_id=received_id,
         )
 
     def _publish_results(self, state):

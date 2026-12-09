@@ -192,6 +192,22 @@ class Info(Generic[T]):
         object.__setattr__(self, "_producer_execution_id", producer_execution_id)
 
     @classmethod
+    def _from_fields(cls, fields, *, parent_ids=(), origin_kind="user", run_id=None) -> Info[Any]:
+        """Reuse validated Info payloads underneath a newly constructed object."""
+        frozen = []
+        for key, value in fields:
+            _check_text(key)
+            if type(value) is Info:
+                payload = value.data
+            else:
+                payload = _freeze(plain_data(value) if isinstance(value, Info) else value)
+            frozen.append((key, payload))
+        item = object.__new__(cls)
+        item._initialize(FrozenDict(tuple(frozen)), None, None, None)
+        item._set_origin(parent_ids, origin_kind, run_id, None, None)
+        return item
+
+    @classmethod
     def _from_checkpoint(cls, snapshot: Mapping[str, Any]) -> Info[Any]:
         item = object.__new__(cls)
         item._initialize(

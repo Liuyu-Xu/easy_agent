@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
-import inspect
 import json
 from time import perf_counter
 from typing import Any, Mapping
@@ -18,6 +17,7 @@ from .errors import (
     _AttemptDeadlineExpired, _safe_error,
 )
 from .info import Info, plain_data
+from .node import _is_async_callable
 from ._plan import _NodePlan, _ToolDescriptor
 from ._runtime import _RunState
 from ._json import load_object
@@ -178,7 +178,7 @@ class _ToolCallMixin:
 
     async def _invoke_tool(self, state, descriptor, args, kwargs, execution_id, attempt, deadline):
         target = descriptor.callable
-        if inspect.iscoroutinefunction(target):
+        if _is_async_callable(target):
             value = await target(*args, **kwargs)
         else:
             value = await self._call_blocking(state, execution_id, attempt, deadline, target, *args, **kwargs)

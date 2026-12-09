@@ -11,7 +11,7 @@ from uuid import NAMESPACE_URL, uuid5
 from weakref import ref
 
 from ._definition import DEFINITION_LOCK
-from ._plan import _Edge, _NodePlan, _Slot, _Topology, _topological_order
+from ._plan import _Edge, _NodePlan, _Slot, _Topology, _critical_path_priority, _topological_order
 from .config import _ACCOUNT_FIELDS, _normalize_name_set, _validate_int
 from .errors import GraphValidationError, PermissionDeniedError, UnsupportedFeatureError, _safe_error
 from .hub import _Ports, _keys
@@ -369,12 +369,7 @@ def expand_graph_nodes(root: Graph, topology: _Topology) -> _Topology:
     if root._schedule == "critical_path":
         if contains_cycle:
             raise _safe_error(UnsupportedFeatureError, "critical_path 适用于无环图")
-        ranks = {}
-        for node_id in reversed(order):
-            ranks[node_id] = int(not nodes[node_id].relay) + max(
-                (ranks[target] for target in successors[node_id]), default=0,
-            )
-        priority = MappingProxyType(ranks)
+        priority = _critical_path_priority(order, nodes, declarations)
     return _Topology(
         MappingProxyType(nodes), tuple(dict.fromkeys(slot.node_id for slot in starts)),
         topology.conditional, topology.has_cycle, priority, starts, ends, MappingProxyType(declarations),

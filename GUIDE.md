@@ -532,8 +532,8 @@ graph = Graph(
     max_concurrency=1,                # 异步最大并发节点槽位
     schedule="fifo",                  # "fifo" 或 "critical_path"（仅 async 无环图）
     log_dir=".easy_agent/logs",       # JSONL 日志目录
-    audit="jsonl",                    # "jsonl"（默认）| "memory"（最近16次）| "off"
-    inline_replay_safe=False,         # True 时无显式 timeout 的 replay_safe 节点直调（不可与 Graph(timeout=...) 同时启用）
+    audit="jsonl",                    # "jsonl"（默认）| "memory"（最近 16 次，每次 2048 条）| "off"
+    inline_replay_safe=False,         # True 时允许同步顺序入口直调无显式 timeout 的 replay_safe 节点
     trust_env=False,                  # 是否允许读取系统 HTTP 代理环境变量
     allowed_tools={"query_policy"},   # 工具白名单
     allowed_permissions={"policy:read"},  # 权限白名单
@@ -697,6 +697,12 @@ print(compiled([Info(100)])[0].data)          # 200
 # 注意：修改图结构或共享工具声明后需重新调用 compile()
 ```
 
+模型会话最多缓存 16 个客户端。达到上限时优先回收最久未使用的空闲客户端，全部在用时为本次请求创建临时客户端。已编译图保留编译时的账户配置，变更函数工具的签名、参数默认值、标注或文档后须重新编译。
+
+`inline_replay_safe=True` 用于同步顺序执行，支持包含模型节点的混合图。内联节点返回后仍检查尝试期限。`await graph.arun()` 在调用方的事件循环上通过工作线程执行同步节点，以保留超时和取消能力。显式设置图超时或 `execution="async"` 时须关闭内联。
+
+`schedule="critical_path"` 按后续路径估计成本安排就绪节点。内置模型、工具、普通节点和子图透传节点的权重分别为 8、3、1 和 0，同优先级保持队列顺序。
+
 ---
 
 ## 7. 持久化、人工审批、历史重放与改稿分叉
@@ -731,14 +737,20 @@ fast_store = RunStore(
     codec="msgpack",                       # "json" 或 "msgpack"（库内可混读）
     sync_mode="full",                      # "full"（默认）或 "normal"（更低延迟，仅限允许断电丢末次提交场景）
     busy_timeout_ms=5000,                  # SQLite 锁等待毫秒数
-    snapshot_compression_threshold=4096,   # 超过 4 KiB 自动 zlib 压缩检查点快照
+    snapshot_compression_threshold=4096,   # 检查点编码达到 4 KiB 时尝试压缩
+    info_compression_threshold=4096,       # 单条 Info 编码达到 4 KiB 时尝试压缩
 )
 
-# 批量处理时用上下文管理器复用 SQLite 连接与同步运行器
-with RunStore(".easy_agent/runs.sqlite3") as store:
-    ...
-# 等价于：with store.session():
+# 同步批量运行，共享 SQLite 写入资源和 HTTP 客户端
+with fast_store.session(), graph.model_session():
+    result = graph.run([Info("第一条")], store=fast_store)
+
+# 异步批量运行，async with fast_store 等价于 fast_store.asession()
+async with fast_store.asession(), graph.model_session():
+    result = await graph.arun([Info("第二条")], store=fast_store)
 ```
+
+压缩阈值以编码后的字节数计算。达到阈值后使用一级 zlib，体积至少减少 15% 时才保存压缩数据。两项阈值均默认关闭。批量检查点保留首尾完整状态，可在中间选用更小的增量帧，最多连续回放 31 帧。本版本可读取原有完整快照、增量帧和压缩记录。
 
 ### 7.2 持久化运行与人工审批闭环
 
@@ -823,6 +835,8 @@ with RunStore(".easy_agent/approval.sqlite3") as store:
 ## 8. 日志审计与异常体系
 
 ### 8.1 日志与审计查询
+
+`audit="memory"` 保留最近 16 次已完成运行，每次最多保存最新 2048 条事件。较早事件会被淘汰。未应用筛选且从头查询时，可用首条事件的 `commit_sequence` 判断运行内是否发生过截断。
 
 事件按 4 个类别记录：`"graph"`（图启动/投递/汇合/发布/完成）、`"node"`（节点尝试/成功/失败/超时）、`"model"`（模型请求/Token 用量/工具轮次）、`"audit"`（凭据解析、权限拒绝、审批请求与决定、分叉记录）。
 

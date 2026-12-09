@@ -251,6 +251,9 @@ class _ConfigResolver:
                 key = path, self._file_stamp(path), self.keys
                 cached = self.file_cache.get(key)
                 if cached is None:
+                    for previous in tuple(self.file_cache):
+                        if previous[0] == path and previous[1] != key[1]:
+                            del self.file_cache[previous]
                     cached = read_selected_env(path, self.keys)
                     if key[1] == self._file_stamp(path):
                         if len(self.file_cache) >= 16:

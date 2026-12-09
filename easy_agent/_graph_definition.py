@@ -126,6 +126,9 @@ class _GraphDefinitionMixin:
 
     def _invalidate_plan(self) -> None:
         self._plan_cache.clear()
+        object.__setattr__(self, "_plan_cache_stamp", None)
+        object.__setattr__(self, "_tool_declarations_cache", None)
+        object.__setattr__(self, "_native_support_cache", None)
         object.__setattr__(self, "_plan_inputs", None)
         self._env_cache.clear()
         object.__setattr__(self, "_definition_generation", object())
@@ -161,6 +164,9 @@ class _GraphDefinitionMixin:
             raise _safe_error(OwnershipError, "子图已归属父图，请通过根 Graph 操作")
 
     def _tool_declarations(self) -> tuple[Tool, ...]:
+        cached = self._tool_declarations_cache
+        if cached is not None:
+            return cached
         found: list[Tool] = []
         pending = list(iter_leaf_declarations(self))
         seen: set[int] = set()
@@ -172,7 +178,11 @@ class _GraphDefinitionMixin:
             if isinstance(node, Tool):
                 found.append(node)
             pending.extend(tool for tool in node.tools if isinstance(tool, Tool))
-        return tuple(found)
+        result = tuple(found)
+        # Shared, editable tools can change their dependencies outside this graph.
+        if all(tool.owner is self or (tool.owner is not None and tool.owner._attached) for tool in result):
+            object.__setattr__(self, "_tool_declarations_cache", result)
+        return result
 
     @property
     def id(self) -> str:

@@ -6,6 +6,7 @@ import asyncio
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import cached_property
 from hashlib import sha256
@@ -19,7 +20,10 @@ from time import perf_counter, time
 from types import MappingProxyType
 from typing import Any, Callable, Literal, Mapping
 
-from ._checkpoint import _compress_snapshot, _delta, _dump, _expand, _msgpack, _read_snapshot, _unpack
+from ._checkpoint import (
+    _MAX_DELTA_CHAIN, _compress_snapshot, _delta, _dump, _expand, _msgpack,
+    _read_snapshot, _snapshot_size_floor, _unpack,
+)
 from ._run_lock import _claim_range
 from ._runtime import _ApprovalWait, _Retry, _RunState, _SyncLoop, _WorkItem
 from .errors import GraphValidationError, LoggingError, ResultError, _safe_error
@@ -33,6 +37,12 @@ _EVENT_NULLS = dict.fromkeys((
     "span_id", "parent_span_id", "node_id", "node_execution_id", "attempt",
     "delivery_id", "cause_event_id", "fork_group_id", "session_id", "round_index", "tool_call_id",
 ))
+
+
+def _references_previous(frame, checkpoint_id, previous_id):
+    base = frame.get("base")
+    return (frame.get("previous") is True and type(base) is int
+            and 0 < base == checkpoint_id - 1 == previous_id)
 
 
 @dataclass(frozen=True)
@@ -273,39 +283,50 @@ class _StoreWriter:
         return result
 
     def _close(self):
-        self.session.__exit__(None, None, None)
+        session, self.session = self.session, None
+        session.__exit__(None, None, None)
 
     async def close(self):
         try:
             if self.session is not None:
                 await self.call(self._close)
         finally:
+            self.pool.shutdown(wait=False)
+
+    def close_sync(self):
+        try:
+            if self.session is not None:
+                self.pool.submit(self._close).result()
+        finally:
             self.pool.shutdown(wait=True)
 
 
 class _SyncSession:
     def __init__(self, store):
-        self.writer = store._write_session()
+        self.store = store
+        self.writer = None
         self.runner = None
+        self.connection = None
+        self.connections = ExitStack()
 
     def get_runner(self):
         if self.runner is None:
-            runner = _SyncLoop()
-            try:
-                runner.run(self.writer.__aenter__())
-            except BaseException:
-                runner.close()
-                raise
-            self.runner = runner
+            self.runner = _SyncLoop()
         return self.runner
 
+    def get_connection(self):
+        if self.connection is None:
+            self.connection = self.connections.enter_context(self.store._connection_scope())
+        return self.connection
+
     def close(self):
-        if self.runner is not None:
-            with closing(self.runner) as runner:
-                try:
-                    runner.close_streams()
-                finally:
-                    runner.run(self.writer.__aexit__(None, None, None))
+        with self.connections:
+            try:
+                if self.runner is not None:
+                    self.runner.close()
+            finally:
+                if self.writer is not None and self.store._release_writer(self.writer):
+                    self.writer.close_sync()
 
 
 def _wal_fixed(version: tuple[int, ...]) -> bool:
@@ -321,6 +342,7 @@ class RunStore:
         self, path: str | Path, *, codec: Literal["json", "msgpack"] = "json",
         sync_mode: Literal["full", "normal"] = "full", busy_timeout_ms: int = 5000,
         snapshot_compression_threshold: int | None = None,
+        info_compression_threshold: int | None = None,
     ) -> None:
         if codec not in ("json", "msgpack"):
             raise ValueError("codec 必须是 json 或 msgpack")
@@ -331,20 +353,26 @@ class RunStore:
             raise ValueError("busy_timeout_ms 超出 SQLite 支持的范围")
         if snapshot_compression_threshold is not None:
             _validate_int("snapshot_compression_threshold", snapshot_compression_threshold)
+        if info_compression_threshold is not None:
+            _validate_int("info_compression_threshold", info_compression_threshold)
         self._sync_mode = sync_mode.upper()
         self._busy_timeout_ms = busy_timeout_ms
         self._compression_threshold = snapshot_compression_threshold
+        self._info_compression_threshold = info_compression_threshold
         self._msgpack = _msgpack() if codec == "msgpack" else None
         self.path = Path(path).resolve()
-        new_database = not self.path.exists()
+        try:
+            new_database = self.path.stat().st_size == 0
+        except FileNotFoundError:
+            new_database = True
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock_path = self.path.with_name(self.path.name + ".lock")
         self._connections = local()
         self._writer_lock = Lock()
         self._writer = None
-        with self._connect() as connection:
-            if new_database and _wal_fixed(sqlite3.sqlite_version_info):
-                connection.execute("PRAGMA journal_mode=WAL").fetchone()
+        self._async_contexts = ContextVar("easy_agent_store_contexts", default=())
+        journal_mode = ("WAL" if _wal_fixed(sqlite3.sqlite_version_info) else "TRUNCATE") if new_database else None
+        with self._connect(journal_mode=journal_mode) as connection:
             connection.executescript("""
                 CREATE TABLE IF NOT EXISTS easy_agent_runs (
                     run_id TEXT PRIMARY KEY, workflow TEXT NOT NULL,
@@ -390,37 +418,55 @@ class RunStore:
         connection.execute("CREATE INDEX IF NOT EXISTS easy_agent_events_node ON easy_agent_events (run_id, node_id, sequence)")
 
     @contextmanager
-    def _session(self):
-        try:
-            current = getattr(self._connections, "current", None)
-            if current is not None:
-                yield current
-                return
-            with closing(sqlite3.connect(self.path, timeout=self._busy_timeout_ms / 1000)) as connection:
-                connection.row_factory = sqlite3.Row
-                connection.execute(f"PRAGMA synchronous={self._sync_mode}")
-                connection.execute("PRAGMA temp_store=MEMORY")
-                connection.execute("PRAGMA cache_size=-16000")
-                if connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete":
-                    connection.execute("PRAGMA journal_mode=TRUNCATE").fetchone()
-                self._connections.current = connection
-                try:
-                    yield connection
-                finally:
-                    del self._connections.current
-        except sqlite3.Error:
-            raise _safe_error(LoggingError, "无法读写运行存储") from None
+    def _session(self, *, journal_mode=None):
+        current = getattr(self._connections, "current", None)
+        if current is not None:
+            yield current
+            return
+        session = getattr(self._connections, "sync_session", None)
+        if session is not None:
+            yield session.get_connection()
+        else:
+            with self._connection_scope(journal_mode=journal_mode) as connection:
+                yield connection
 
     @contextmanager
-    def _connect(self):
-        with self._session() as connection:
+    def _connection_scope(self, *, journal_mode=None):
+        connection = None
+        try:
+            connection = sqlite3.connect(self.path, timeout=self._busy_timeout_ms / 1000)
+            connection.row_factory = sqlite3.Row
+            connection.execute(f"PRAGMA synchronous={self._sync_mode}")
+            connection.execute("PRAGMA temp_store=MEMORY")
+            connection.execute("PRAGMA cache_size=-16000")
+            if journal_mode is None and connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete":
+                journal_mode = "TRUNCATE"
+            if journal_mode is not None:
+                connection.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()
+        except sqlite3.Error:
+            if connection is not None:
+                connection.close()
+            raise _safe_error(LoggingError, "无法读写运行存储") from None
+        with closing(connection):
+            self._connections.current = connection
             try:
-                with connection:
-                    yield connection
-            except BaseException:
-                if connection.in_transaction:
-                    connection.rollback()
-                raise
+                yield connection
+            finally:
+                del self._connections.current
+
+    @contextmanager
+    def _connect(self, *, journal_mode=None):
+        try:
+            with self._session(journal_mode=journal_mode) as connection:
+                try:
+                    with connection:
+                        yield connection
+                except BaseException:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    raise
+        except sqlite3.Error:
+            raise _safe_error(LoggingError, "无法读写运行存储") from None
 
     def __enter__(self):
         context = self.session()
@@ -436,16 +482,32 @@ class RunStore:
     @contextmanager
     def session(self):
         """Reuse the calling thread's connection and synchronous resume resources."""
-        with self._session():
-            if getattr(self._connections, "sync_session", None) is not None:
+        if getattr(self._connections, "sync_session", None) is not None:
+            yield self
+            return
+        with closing(_SyncSession(self)) as session:
+            self._connections.sync_session = session
+            try:
                 yield self
-                return
-            with closing(_SyncSession(self)) as session:
-                self._connections.sync_session = session
-                try:
-                    yield self
-                finally:
-                    del self._connections.sync_session
+            finally:
+                del self._connections.sync_session
+
+    async def __aenter__(self):
+        context = self.asession()
+        entered = await context.__aenter__()
+        self._async_contexts.set((*self._async_contexts.get(), context))
+        return entered
+
+    async def __aexit__(self, *exception):
+        contexts = self._async_contexts.get()
+        self._async_contexts.set(contexts[:-1])
+        return await contexts[-1].__aexit__(*exception)
+
+    @asynccontextmanager
+    async def asession(self):
+        """Keep the SQLite writer available across asynchronous operations."""
+        async with self._write_session():
+            yield self
 
     def _active_sync_runner(self):
         session = getattr(self._connections, "sync_session", None)
@@ -466,16 +528,23 @@ class RunStore:
                 self._writer = _StoreWriter(self)
             writer = self._writer
             writer.users += 1
+            session = getattr(self._connections, "sync_session", None)
+            if session is not None and session.writer is None:
+                session.writer = writer
+                writer.users += 1
         try:
             yield writer.call
         finally:
-            with self._writer_lock:
-                writer.users -= 1
-                last = writer.users == 0
-                if last:
-                    self._writer = None
-            if last:
+            if self._release_writer(writer):
                 await writer.close()
+
+    def _release_writer(self, writer):
+        with self._writer_lock:
+            writer.users -= 1
+            if writer.users:
+                return False
+            self._writer = None
+            return True
 
     @contextmanager
     def _claim(self, run_id: str):
@@ -517,7 +586,8 @@ class RunStore:
                     state.plan.nodes[item.node_id].name for item in pending
                 ]
             info_rows = tuple(
-                (state.run_id, key, self._encode(info.to_dict()), _dump(info.parent_ids) if info.parent_ids else "[]")
+                (state.run_id, key, _compress_snapshot(self._encode(info.to_dict()), self._info_compression_threshold),
+                 _dump(info.parent_ids) if info.parent_ids else "[]")
                 for key, info in records.items()
             )
             config_rows = {}
@@ -638,13 +708,29 @@ class RunStore:
         """, (_dump(inherited.roots), inherited.run_id, branch_id, inherited.run_id))
 
     def _history_rows(self, history):
-        base_id, first = history[0]
-        last_id = history[-1][0]
+        previous, depth = None, 0
+        wide_batch = len(history) >= 8
         for checkpoint_id, write in history:
-            snapshot = (
-                self._encode_snapshot(_delta(base_id, first.image, write.image))
-                if len(history) >= 8 and base_id < checkpoint_id < last_id else write.snapshot
-            )
+            if wide_batch and previous is not None and checkpoint_id < history[-1][0] and depth < _MAX_DELTA_CHAIN:
+                frame = _delta(checkpoint_id - 1, previous, write.image)
+                frame["previous"] = True
+                delta = self._encode(frame)
+                delta_bytes = len(delta) if isinstance(delta, bytes) or delta.isascii() else len(delta.encode("utf-8"))
+                full_bytes = _snapshot_size_floor(write.image)
+                full = None
+                if delta_bytes * 100 > full_bytes * 85:
+                    full = self._encode(write.image)
+                    full_bytes = len(full) if isinstance(full, bytes) or full.isascii() else len(full.encode("utf-8"))
+                if delta_bytes * 100 <= full_bytes * 85:
+                    snapshot = _compress_snapshot(delta, self._compression_threshold, delta_bytes)
+                    depth += 1
+                else:
+                    assert full is not None
+                    snapshot = _compress_snapshot(full, self._compression_threshold, full_bytes)
+                    depth = 0
+            else:
+                snapshot, depth = write.snapshot, 0
+            previous = write.image
             yield write.run_id, checkpoint_id, write.status, snapshot
 
     def _load_checkpoint(self, run_id: str, checkpoint_id: int) -> tuple[str, dict[str, Any]]:
@@ -657,33 +743,65 @@ class RunStore:
                 raise _safe_error(ResultError, "运行中的检查点不存在", run_id=run_id)
             snapshot = _read_snapshot(row["snapshot"])
             if snapshot["format"] == 2:
-                if type(snapshot.get("base")) is not int or not 0 < snapshot["base"] < checkpoint_id:
+                if snapshot.get("previous") is True:
+                    snapshot = self._load_delta_chain(connection, run_id, checkpoint_id, snapshot)
+                elif type(snapshot.get("base")) is not int or not 0 < snapshot["base"] < checkpoint_id:
                     raise _safe_error(ResultError, "检查点增量基准无效", run_id=run_id)
-                anchor = connection.execute(
-                    "SELECT snapshot FROM easy_agent_run_checkpoints WHERE run_id = ? AND checkpoint_id = ?",
-                    (run_id, snapshot["base"]),
-                ).fetchone()
-                snapshot = _expand(snapshot, _read_snapshot(anchor[0]) if anchor is not None else None)
+                else:
+                    anchor = connection.execute(
+                        "SELECT snapshot FROM easy_agent_run_checkpoints WHERE run_id = ? AND checkpoint_id = ?",
+                        (run_id, snapshot["base"]),
+                    ).fetchone()
+                    snapshot = _expand(snapshot, _read_snapshot(anchor[0]) if anchor is not None else None)
         return row["status"], snapshot
+
+    @staticmethod
+    def _load_delta_chain(connection, run_id, checkpoint_id, snapshot):
+        frames = [snapshot]
+        rows = connection.execute(
+            "SELECT checkpoint_id, snapshot FROM easy_agent_run_checkpoints WHERE run_id = ? "
+            "AND checkpoint_id < ? AND checkpoint_id >= ? ORDER BY checkpoint_id DESC",
+            (run_id, checkpoint_id, checkpoint_id - _MAX_DELTA_CHAIN),
+        )
+        for number, raw in rows:
+            if _references_previous(snapshot, checkpoint_id, number):
+                snapshot, checkpoint_id = _read_snapshot(raw), number
+                if snapshot["format"] == 1:
+                    for frame in reversed(frames):
+                        snapshot = _expand(frame, snapshot)
+                    return snapshot
+                frames.append(snapshot)
+            else:
+                break
+        raise _safe_error(ResultError, "检查点增量基准无效", run_id=run_id)
 
     def history(self, run_id: str) -> tuple[RunCheckpoint, ...]:
         """List committed checkpoints, newest first."""
-        with self._session() as connection:
+        with self._connect() as connection:
             rows = connection.execute(
                 "SELECT checkpoint_id, status, snapshot FROM easy_agent_run_checkpoints "
                 "WHERE run_id = ? ORDER BY checkpoint_id", (run_id,),
             ).fetchall()
             history = []
-            anchor = anchor_id = names = None
+            anchor = anchor_id = previous = previous_id = names = None
+            depth = 0
             for row in rows:
                 snapshot = _read_snapshot(row["snapshot"])
                 if snapshot["format"] == 2:
-                    if type(snapshot.get("base")) is not int or snapshot["base"] != anchor_id:
+                    if (depth < _MAX_DELTA_CHAIN and previous_id is not None and anchor_id == previous_id - depth
+                            and _references_previous(snapshot, row["checkpoint_id"], previous_id)):
+                        snapshot = _expand(snapshot, previous)
+                        depth += 1
+                    elif (snapshot.get("previous") is True or type(snapshot.get("base")) is not int
+                          or snapshot["base"] != anchor_id):
                         raise _safe_error(ResultError, "检查点增量基准无效", run_id=run_id)
-                    snapshot = _expand(snapshot, anchor)
+                    else:
+                        snapshot = _expand(snapshot, anchor)
                 else:
                     anchor = snapshot
                     anchor_id = row["checkpoint_id"]
+                    depth = 0
+                previous, previous_id = snapshot, row["checkpoint_id"]
                 if "next_nodes" in snapshot:
                     next_nodes = tuple(snapshot["next_nodes"])
                 elif row["status"] in _TERMINAL:

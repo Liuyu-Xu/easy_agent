@@ -11,19 +11,43 @@ from concurrent.futures import Future
 from contextlib import ExitStack, closing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import cached_property
 from threading import Lock
 from typing import Any, Awaitable, Callable, Sequence
 from uuid import uuid4
 from weakref import finalize
 
-from ._api import _CLIENT_POOLS, _ModelClients, _ModelClientScope, _amodel_session, _clients_for
+from ._api import (
+    _CLIENT_POOLS, _ModelClients, _ModelClientScope, _amodel_session, _await_cleanup, _cleanup_task, _clients_for,
+)
 from .errors import GraphValidationError, _LimitReached, _safe_error
 from .events import EventStore
-from .info import Info, plain_data
+from .info import Info
 from ._plan import _NodePlan, _Plan
+from ._stream import _ACTIVE_STREAM
 
 
 _SYNC_TASK_SCOPE = ContextVar("easy_agent_sync_task_scope", default=None)
+_SYNC_INLINE_LOOP = ContextVar("easy_agent_sync_inline_loop", default=None)
+
+
+def _validate_inputs(inputs):
+    if not isinstance(inputs, list) or any(not isinstance(info, Info) for info in inputs):
+        raise TypeError("Graph 输入必须是 Info 列表")
+
+
+async def _in_sync_loop(coroutine):
+    token = _SYNC_INLINE_LOOP.set(asyncio.get_running_loop())
+    try:
+        return await coroutine
+    finally:
+        _SYNC_INLINE_LOOP.reset(token)
+
+
+def _on_sync_loop():
+    loop = asyncio.get_running_loop()
+    scope = _SYNC_TASK_SCOPE.get()
+    return _SYNC_INLINE_LOOP.get() is loop or (scope is not None and scope[0] is loop)
 
 
 def _sync_task_factory(loop, coroutine, **options):
@@ -54,7 +78,8 @@ class _SyncLoop:
     def _cancel(self, tasks):
         while pending := [task for task in tasks if not task.done()]:
             for task in pending:
-                task.cancel()
+                if not getattr(task, "_easy_agent_cleanup", False):
+                    task.cancel()
             self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
 
     def run(self, coroutine):
@@ -162,18 +187,17 @@ class _WorkItem:
     execution_id: str | None = None
     attempt: int = 1
     decision: str | None = None
-    _checkpoint_fields: dict[str, Any] = field(init=False, repr=False, compare=False)
 
-    def __post_init__(self):
-        object.__setattr__(self, "_checkpoint_fields", {
+    @cached_property
+    def _checkpoint_fields(self) -> dict[str, Any]:
+        return self.checkpoint_data()
+
+    def checkpoint_data(self) -> dict[str, Any]:
+        return {
             "node_id": self.node_id, "info": self.info.id, "branch_group": self.branch_group,
             "delivery_id": self.delivery_id, "cause_event_id": self.cause_event_id,
             "execution_id": self.execution_id, "attempt": self.attempt, "decision": self.decision,
-        })
-
-    def checkpoint_data(self) -> dict[str, Any]:
-        return self._checkpoint_fields.copy()
-
+        }
 
 def _initial_ready_nodes(plan: _Plan) -> tuple[str, ...]:
     """Project the READY history before delivering entries or building join Infos."""
@@ -244,20 +268,22 @@ def _receive_join_input(state, node, token, info, branch_group, *, source_name=N
     combined = state.joined_infos.get(cache_key)
     reused = combined is not None
     if combined is None:
-        combined = Info._runtime_info(
-            {label: plain_data(item) for label, item in ordered},
-            schema_id=None, schema_version=None, labels=None,
+        combined = Info._from_fields(
+            ordered,
             parent_ids=tuple(item.id for _, item in ordered), origin_kind="join",
-            run_id=state.run_id, producer_node_id=None, producer_execution_id=None,
+            run_id=state.run_id,
         )
         state.joined_infos[cache_key] = combined
-    joined = state.events.append(
-        state.run_id, "InfoJoined", node_id=node.node_id, info_ids=[combined.id, *combined.parent_ids],
-        delivery_id=delivery_id, cause_event_id=cause_event_id, fork_group_id=branch_group,
-        data={"target": node.name, "sources": [label for label, _ in ordered],
-              "branch_group": branch_group, "reused": reused},
-    )
-    state.enqueue(node, _WorkItem(node.node_id, combined, branch_group, delivery_id, joined["event_id"]))
+    event_id = None
+    if state.trace_enabled:
+        joined = state.events.append(
+            state.run_id, "InfoJoined", node_id=node.node_id, info_ids=[combined.id, *combined.parent_ids],
+            delivery_id=delivery_id, cause_event_id=cause_event_id, fork_group_id=branch_group,
+            data={"target": node.name, "sources": [label for label, _ in ordered],
+                  "branch_group": branch_group, "reused": reused},
+        )
+        event_id = joined["event_id"]
+    state.enqueue(node, _WorkItem(node.node_id, combined, branch_group, delivery_id, event_id))
     return False
 
 
@@ -289,7 +315,7 @@ class _Outcome:
     node_plan: _NodePlan
     output: Info[Any]
     node_execution_id: str
-    event_id: str
+    event_id: str | None
     attempt: int
     started_at: float
     deadline: float
@@ -335,16 +361,36 @@ class _RunState:
     outputs: list[Info[Any]] = field(default_factory=list)
     error_type: str | None = None
     save_checkpoint: Callable[[tuple[Info[Any], ...], bool], Awaitable[None]] | None = None
+    confirm_durable: Callable[[], Awaitable[None]] | None = None
     checkpoint_pending: bool = False
     store_next_nodes: bool = True
     subactivity_slots: asyncio.Semaphore | None = None
+    trace_enabled: bool = field(init=False)
+    ready_needs_order: bool = field(init=False)
+    inline_on_loop: bool = False
+
+    def __post_init__(self):
+        self.trace_enabled = self.events.enabled or _ACTIVE_STREAM.get() is not None
+        self.ready_needs_order = bool(self.ready)
 
     def enqueue(self, node: _NodePlan, item: _WorkItem) -> None:
-        (self.relay_ready if node.relay else self.ready).append(item)
+        if node.relay:
+            self.relay_ready.append(item)
+            return
+        priority = self.plan.priority
+        if priority is not None and self.ready and not self.ready_needs_order:
+            self.ready_needs_order = priority[item.node_id] > priority[self.ready[-1].node_id]
+        self.ready.append(item)
 
     async def checkpoint(self, *infos: Info[Any], defer: bool = False) -> None:
         if self.save_checkpoint is not None:
             await self.save_checkpoint(infos, defer)
+
+    async def confirm_checkpoint(self) -> None:
+        if self.confirm_durable is None:
+            await self.checkpoint()
+        else:
+            await self.confirm_durable()
 
     async def close(self) -> None:
         if self._model_clients is None:
@@ -352,19 +398,23 @@ class _RunState:
         clients, self._model_clients = self._model_clients, None
         pending = tuple(task for task in self.owned_tasks if not task.done())
 
-        async def release():
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+        if not pending:
             if self._shared_clients:
                 clients.release()
             else:
-                await clients.close()
+                await _await_cleanup(clients.close())
+            return
 
-        closing = asyncio.create_task(release())
-        if pending:
-            closing.add_done_callback(lambda task: None if task.cancelled() else task.exception())
-        else:
-            await asyncio.shield(closing)
+        def release_when_idle(_):
+            if self._shared_clients:
+                clients.release()
+            else:
+                task = _cleanup_task(clients.close())
+                task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+
+        # The gather itself is never cancelled by the coordinator. A cancelled
+        # run can return while a child continues to use the client.
+        asyncio.gather(*pending, return_exceptions=True).add_done_callback(release_when_idle)
 
     def clients_for_model(self, graph_id):
         if self._model_clients is None:
@@ -400,7 +450,7 @@ class _RunState:
         if self.save_checkpoint is None:
             self.events.flush(self.run_id)
         else:
-            await self.checkpoint()
+            await self.confirm_checkpoint()
         if self.status != "RUNNING":
             raise asyncio.CancelledError()
 

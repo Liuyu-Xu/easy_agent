@@ -26,7 +26,7 @@ from .errors import (
 )
 from .hub import HubNode
 from .graph_node import GraphNode, check_scope_admission, expand_graph_nodes
-from .node import Node
+from .node import Node, _is_async_callable
 from .tools import Tool
 from ._api import _structured_format, validate_model_config
 from ._definition import definition_view
@@ -39,6 +39,7 @@ from ._plan import (
     _Topology,
     _ToolDescriptor,
     _compile_function,
+    _critical_path_priority,
     _topological_order,
 )
 
@@ -70,7 +71,6 @@ class _CompilerMixin:
         topology = self._compile_topology()
         if topology.has_cycle and max_steps_override is None and self._max_steps is None:
             raise _safe_error(GraphValidationError, "包含循环的 Graph 必须显式设置 graph.max_steps")
-        node_plans = dict(topology.nodes)
 
         graph_account = _uses_graph_account(self._graph_defaults, self._env_file, self._api_key_env_explicit)
         if self._plan_inputs is None:
@@ -92,10 +92,14 @@ class _CompilerMixin:
             object.__setattr__(self, "_plan_inputs", (account_used, keys, paths, cacheable))
         account_used, keys, paths, cacheable = self._plan_inputs
         stamp = _ConfigResolver.account_stamp(keys, paths) if account_used and cacheable else None
+        if stamp != self._plan_cache_stamp:
+            self._plan_cache.clear()
+            object.__setattr__(self, "_plan_cache_stamp", stamp)
         cache_key = (max_steps_override, max_concurrency_override, for_run, max_model_requests,
                      max_tool_calls, legacy, stamp)
         if cacheable and cache_key in self._plan_cache:
             return self._plan_cache[cache_key]
+        node_plans = dict(topology.nodes)
         resolver = _ConfigResolver(self._graph_defaults, self._env_file, self._api_key_env_explicit,
                                    keys, file_cache=self._env_cache)
         public_values = resolver.public_values
@@ -118,7 +122,7 @@ class _CompilerMixin:
                 scoped_account = _uses_graph_account(scope.defaults, scope.env_file, scope.explicit_key)
             approval = structure.approval
             process = node.process
-            async_process = inspect.iscoroutinefunction(process)
+            async_process = _is_async_callable(process)
             is_model_node = approval is None and getattr(process, "__func__", None) is Node.process
             if node.replay_safe and (async_process or approval or structure.is_tool or node.tools or node.required_permissions):
                 raise _safe_error(GraphValidationError, f"节点 {name} 的 replay_safe 仅适用于无外部动作的同步 process")
@@ -366,10 +370,7 @@ class _CompilerMixin:
         if self._schedule == "critical_path":
             if has_cycle:
                 raise _safe_error(UnsupportedFeatureError, "critical_path 适用于无环图")
-            ranks = {}
-            for node_id in reversed(order):
-                ranks[node_id] = 1 + max((ranks[target] for target in targets[node_id] if target is not None), default=0)
-            priority = MappingProxyType(ranks)
+            priority = _critical_path_priority(order, node_plans, self._nodes_by_id)
         topology = _Topology(
             MappingProxyType(node_plans), start_ids, conditional, has_cycle, priority,
             self._start_slots if self._start_slots is not None else tuple(_Slot(node_id) for node_id in start_ids),

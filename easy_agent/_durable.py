@@ -494,22 +494,33 @@ async def _advance(
 ):
     batch = _CheckpointBatch(store, state, known, create, scope, inherited)
     lock = asyncio.Lock()
+    confirmed = (state.steps, state.model_requests, state.tool_calls)
 
-    async def checkpoint(infos, defer):
+    async def checkpoint(infos, defer, reservation=None):
+        nonlocal confirmed
         batch.add_infos(infos)
         async with lock:
-            if not defer and len(state.admitted) + len(state.claimed) > 1:
+            if (reservation is not None and batch.error is None
+                    and all(needed <= saved for needed, saved in zip(reservation, confirmed))):
+                return
+            if not defer and state.admitted:
                 # Give concurrent valid reservations in this turn one commit.
                 await asyncio.sleep(0)
             try:
                 prepared = batch.stage(defer)
                 if prepared is not None:
                     await write(store._save, prepared)
+                    budgets = prepared.image["budgets"]
+                    confirmed = budgets["steps"], budgets["model_requests"], budgets["tool_calls"]
             except LoggingError as failure:
                 batch.error = failure
                 raise
 
+    async def confirm():
+        await checkpoint((), False, (state.steps, state.model_requests, state.tool_calls))
+
     state.save_checkpoint = checkpoint
+    state.confirm_durable = confirm
     action = _decision_state(state, decision)
     if action != "run":
         if action == "interrupted":
