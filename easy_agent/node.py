@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import inspect
 import os
 from types import MappingProxyType
@@ -28,6 +29,12 @@ _DEFINITION_FIELDS = frozenset({
     "_owner_ref", "_owner_identity", "_outgoing", "_route_rule",
     "_receive_rule", "_approval_spec", "tool_name", "description", "side_effect",
 })
+
+
+def _is_async_callable(fn: Any) -> bool:
+    while isinstance(fn, partial):
+        fn = fn.func
+    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(type(fn), "__call__", None))
 
 
 @dataclass(frozen=True)
@@ -128,8 +135,6 @@ class Node:
                 inspect.signature(process).bind(object())
             except (TypeError, ValueError):
                 raise TypeError("process 必须能接受单个位置参数 Info") from None
-            if not inspect.iscoroutinefunction(process) and inspect.iscoroutinefunction(process.__call__):
-                process = process.__call__
         if approval_expires_in is not None and approval_permission is None:
             raise ValueError("approval_expires_in 须指定 approval_permission")
         approval = None
@@ -211,6 +216,9 @@ class Node:
         elif name == "replay_safe":
             if not isinstance(value, bool):
                 raise TypeError("replay_safe 必须是 bool")
+        elif name == "process":
+            if not callable(value):
+                raise TypeError("process 必须可调用")
         else:
             _validate_config_value(name, value)
         if name == "max_attempts":
@@ -477,4 +485,4 @@ class Node:
 
     @property
     def is_async(self) -> bool:
-        return inspect.iscoroutinefunction(self.process)
+        return _is_async_callable(self.process)
