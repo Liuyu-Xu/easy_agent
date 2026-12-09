@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import math
+from threading import Lock
 from types import MappingProxyType
 from typing import Any, Generic, TypeVar
 from uuid import uuid4
@@ -14,6 +15,7 @@ from uuid import uuid4
 from .errors import _safe_error, InfoError
 
 T = TypeVar("T")
+_HASH_LOCKS = tuple(Lock() for _ in range(16))
 
 
 class FrozenDict(Mapping[str, Any]):
@@ -43,16 +45,30 @@ class FrozenDict(Mapping[str, Any]):
         return str(self._lookup)
 
 
+def _check_text(value: Any) -> None:
+    if not isinstance(value, str):
+        raise _safe_error(InfoError, "Info 文本与标签必须是字符串")
+    if not str.isascii(value):
+        try:
+            str.encode(value, "utf-8")
+        except UnicodeEncodeError:
+            raise _safe_error(InfoError, "Info 文本必须可编码为 UTF-8") from None
+
+
 def _freeze(value: Any, path: str = "data") -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         raise _safe_error(InfoError, f"{path} 的浮点数必须是有限值")
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if isinstance(value, str):
+        _check_text(value)
+        return value
+    if value is None or isinstance(value, (int, float, bool)):
         return value
     if isinstance(value, Mapping):
         frozen: list[tuple[str, Any]] = []
         for key, item in value.items():
             if not isinstance(key, str):
                 raise _safe_error(InfoError, f"{path} 的字典键必须是字符串，收到 {type(key).__name__}")
+            _check_text(key)
             frozen.append((key, _freeze(item, f"{path}.<field>")))
         return FrozenDict(tuple(frozen))
     if isinstance(value, (list, tuple)):
@@ -112,6 +128,15 @@ class Info(Generic[T]):
         self._initialize(_freeze(data), schema_id, schema_version, labels)
 
     def _initialize(self, data, schema_id, schema_version, labels, *, digest=None, identity=None) -> None:
+        for schema in (schema_id, schema_version):
+            if schema is not None:
+                _check_text(schema)
+        if labels is not None and not isinstance(labels, Mapping):
+            raise _safe_error(InfoError, "Info.labels 必须是字符串到字符串的映射")
+        label_values = {} if labels is None else dict(labels)
+        for key, value in label_values.items():
+            _check_text(key)
+            _check_text(value)
         info_id, created_at = identity if identity is not None else (uuid4().hex, datetime.now(timezone.utc))
         object.__setattr__(self, "_sealed", False)
         object.__setattr__(self, "_data", data)
@@ -124,14 +149,17 @@ class Info(Generic[T]):
         object.__setattr__(self, "_producer_node_id", None)
         object.__setattr__(self, "_producer_execution_id", None)
         object.__setattr__(self, "_created_at", created_at)
-        object.__setattr__(self, "_content_hash", _hash_data(data) if digest is None else digest)
-        object.__setattr__(self, "_labels", MappingProxyType(dict(labels or {})))
+        object.__setattr__(self, "_content_hash", digest)
+        object.__setattr__(self, "_labels", MappingProxyType(label_values))
         object.__setattr__(self, "_sealed", True)
 
     def __setattr__(self, name: str, value: Any) -> None:
         if getattr(self, "_sealed", False):
             raise AttributeError("Info 是不可变对象")
         object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("Info 是不可变对象")
 
     @classmethod
     def _runtime_info(
@@ -149,7 +177,7 @@ class Info(Generic[T]):
     ) -> "Info[Any]":
         item = object.__new__(cls)
         if type(data) is Info:
-            item._initialize(data.data, schema_id, schema_version, labels, digest=data.content_hash)
+            item._initialize(data.data, schema_id, schema_version, labels, digest=data._content_hash)
         else:
             payload = data.data if isinstance(data, Info) else data
             item._initialize(_freeze(payload), schema_id, schema_version, labels)
@@ -231,6 +259,10 @@ class Info(Generic[T]):
 
     @property
     def content_hash(self) -> str:
+        if self._content_hash is None:
+            with _HASH_LOCKS[(id(self) >> 4) % len(_HASH_LOCKS)]:
+                if self._content_hash is None:
+                    object.__setattr__(self, "_content_hash", _hash_data(self._data))
         return self._content_hash
 
     @property

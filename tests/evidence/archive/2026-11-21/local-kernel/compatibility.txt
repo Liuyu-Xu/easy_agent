@@ -1,2 +1,0 @@
-before_to_after: passed, stored approval and result verified
-after_direct_to_before: passed, stored approval and result verified

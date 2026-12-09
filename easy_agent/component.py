@@ -89,6 +89,8 @@ def _subgraph(graph: Graph) -> _Subgraph:
     graph._ensure_definition_mutable()
     if graph._edit_depth:
         raise _safe_error(GraphValidationError, "编辑中的图不能作为子图装配")
+    if any(slot.port is not None for slot in (*(graph._start_slots or ()), *(graph._end_slots or ()))):
+        raise _safe_error(UnsupportedFeatureError, "端口边界通过 Graph.as_node() 装配")
     nodes = graph._nodes_by_id
     roots, leaves = set(nodes), set(nodes)
     relations, routes, receives = [], {}, {}

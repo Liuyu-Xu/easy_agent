@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from hashlib import sha256
 from io import StringIO
 import math
 import os
@@ -19,6 +20,18 @@ if TYPE_CHECKING:
 
 
 _UNSET = object()
+
+
+def _normalize_name_set(name: str, value: Any) -> frozenset[str]:
+    if value is None:
+        return frozenset()
+    if not isinstance(value, (set, frozenset)):
+        raise TypeError(f"{name} 必须是 set、frozenset 或 None")
+    if any(not isinstance(item, str) for item in value):
+        raise TypeError(f"{name} 的元素必须是字符串")
+    if any(not item or any(char.isspace() for char in item) for item in value):
+        raise ValueError(f"{name} 的名称必须非空且不包含空白")
+    return frozenset(value)
 
 
 def _validate_int(name: str, value: Any, *, minimum: int = 1,
@@ -81,6 +94,7 @@ _ACCOUNT_DEFAULTS = {
     "model": "deepseek-v4-flash",
     "base_url": "https://api.deepseek.com",
 }
+_ACCOUNT_FIELDS = frozenset((*_ACCOUNT_DEFAULTS, "api_key_env"))
 
 LLM_ENV_KEYS = {
     "provider": "EASY_AGENT_PROVIDER",
@@ -166,7 +180,7 @@ def read_selected_env(path: Path | None, keys: set[str]) -> dict[str, str]:
 @dataclass(frozen=True)
 class ConfigSnapshot:
     public_values: Mapping[str, str | int | float | None]
-    secret_values: Mapping[str, str]
+    secret_values: Mapping[str, str] = field(repr=False)
     secret_sources: Mapping[str, str]
     max_steps: int
     max_concurrency: int
@@ -202,18 +216,27 @@ def resolve_key(
     return None, "missing"
 
 
+def _uses_graph_account(defaults: Mapping[str, Any], env_file: Path | None, explicit_key: bool) -> bool:
+    return env_file is not None or explicit_key or any(defaults[key] is not None for key in _ACCOUNT_DEFAULTS)
+
+
+def _valid_api_key(value: str | None) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip() and "\r" not in value and "\n" not in value
+
+
 class _ConfigResolver:
     """One compilation's file cache and isolated node account snapshots."""
 
     def __init__(self, defaults: Mapping[str, Any], env_file: Path | None,
-                 explicit_key: bool, nodes: tuple[Node, ...]) -> None:
+                 explicit_key: bool, keys: frozenset[str], *, file_cache=None,
+                 namespace: str = "", scoped_defaults: frozenset[str] | None = None) -> None:
         self.defaults = defaults
         self.env_file = env_file
         self.explicit_key = explicit_key
-        self.keys = set(DEFAULT_ENV_KEYS.values()) | set(LLM_ENV_KEYS.values())
-        if defaults['api_key_env']:
-            self.keys.add(str(defaults['api_key_env']))
-        self.keys.update(node.api_key_env for node in nodes if node.api_key_env)
+        self.keys = keys
+        self.namespace = namespace
+        self.scoped_defaults = scoped_defaults
+        self.file_cache = file_cache
         self.files = {}
         self.legacy = None
         self.public_values = {}
@@ -222,33 +245,65 @@ class _ConfigResolver:
 
     def _read(self, path: Path | None) -> dict[str, str]:
         if path not in self.files:
-            self.files[path] = read_selected_env(path, self.keys)
+            if path is None or self.file_cache is None:
+                self.files[path] = read_selected_env(path, self.keys)
+            else:
+                key = path, self._file_stamp(path), self.keys
+                cached = self.file_cache.get(key)
+                if cached is None:
+                    cached = read_selected_env(path, self.keys)
+                    if key[1] == self._file_stamp(path):
+                        if len(self.file_cache) >= 16:
+                            self.file_cache.pop(next(iter(self.file_cache)))
+                        self.file_cache[key] = cached
+                self.files[path] = cached
         return self.files[path]
+
+    @staticmethod
+    def _file_stamp(path):
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    @staticmethod
+    def account_stamp(keys, paths):
+        # Only a digest of environment values belongs in the plan cache key.
+        environment = tuple((key, os.environ.get(key)) for key in sorted(keys))
+        digest = sha256(repr(environment).encode("utf-8", "surrogatepass")).digest()
+        return digest, tuple((path, _ConfigResolver._file_stamp(path)) for path in paths)
 
     def _legacy_account(self):
         if self.legacy is None:
             values = self._read(self.env_file)
-            selected = select_env_keys(values)
+            selected = select_env_keys(values, include_environment=self.scoped_defaults is None)
             account = {}
+            prefix = f"graphs.{self.namespace}." if self.namespace else "graph."
             for key, fallback in _ACCOUNT_DEFAULTS.items():
-                value, source = resolve_key(
-                    selected[key], explicit=self.defaults[key], env_file_values=values,
-                )
-                if value is None and fallback is not None:
+                if self.scoped_defaults is None:
+                    value, source = resolve_key(selected[key], explicit=self.defaults[key], env_file_values=values)
+                elif key not in self.scoped_defaults and selected[key] in values:
+                    value, source = values[selected[key]], "env_file"
+                else:
+                    value = self.defaults[key]
+                    source = "graph" if value is not None else "missing"
+                if self.scoped_defaults is None and value is None and fallback is not None:
                     value, source = fallback, 'library_default'
                 account[key] = value
-                self.public_values[f'graph.{key}'] = value
-                self.public_values[f'graph.{key}_source'] = source
+                self.public_values[f'{prefix}{key}'] = value
+                self.public_values[f'{prefix}{key}_source'] = source
             reference = self.defaults['api_key_env'] if self.explicit_key else selected['api_key']
             self.legacy = account, values, reference
         return self.legacy
 
-    def resolve(self, node: Node, *, resolve_account: bool) -> dict[str, Any]:
+    def resolve(self, node: Node, *, resolve_account: bool, legacy: bool = False,
+                node_name: str | None = None, node_id: str | None = None) -> dict[str, Any]:
         scoped = resolve_account and node.env_file is not None
         reference = node.api_key_env
         secret = secret_id = None
         if not resolve_account:
-            account = _ACCOUNT_DEFAULTS
+            account = _ACCOUNT_DEFAULTS if legacy else {}
             sources = dict.fromkeys(account, "library_default")
         elif scoped:
             values = self._read(node.env_file)
@@ -258,30 +313,36 @@ class _ConfigResolver:
             reference = reference or selected['api_key']
             secret = values.get(reference)
             secret_source = 'env_file' if reference in values else 'missing'
-            secret_id = f'{node.id}:{reference}'
+            secret_id = f'{node_id or node.id}:{reference}'
         else:
             account, values, default_reference = self._legacy_account()
             sources = dict.fromkeys(account, 'graph')
             reference = reference or default_reference
             if reference:
-                secret, secret_source = resolve_key(reference, explicit=None, env_file_values=values)
-            secret_id = reference
+                if self.scoped_defaults is None:
+                    secret, secret_source = resolve_key(reference, explicit=None, env_file_values=values)
+                else:
+                    secret, secret_source = values.get(reference), 'env_file' if reference in values else 'missing'
+                secret_id = f'{self.namespace}:{reference}' if self.namespace else reference
         effective = {}
-        prefix = f'nodes.{node.name}.'
+        prefix = f'nodes.{node_name if node_name is not None else node.name}.'
         for key, default in account.items():
             local = getattr(node, key)
             effective[key] = local if local is not None else default
             self.public_values[prefix + key] = effective[key]
             self.public_values[f'{prefix}{key}_source'] = 'node' if local is not None else sources[key]
-        if scoped:
+        if resolve_account and (scoped or self.scoped_defaults is not None):
             if any(not isinstance(effective[key], str) or not effective[key].strip()
-                   for key in ('model', 'base_url')) or not secret:
-                raise _safe_error(ConfigurationError, '节点 env_file 账户必须提供 model、base_url 和所选密钥')
+                   for key in ('model', 'base_url')) or not _valid_api_key(secret):
+                kind = "节点" if scoped else "子图"
+                raise _safe_error(ConfigurationError, f'{kind} env_file 账户必须提供 model、base_url 和所选密钥')
+        if scoped:
             self.public_values[prefix + 'env_file'] = str(node.env_file)
         for key in ('temperature', 'max_output_tokens', 'input_token_budget', 'timeout', 'max_attempts'):
             local = getattr(node, key)
             effective[key] = local if local is not None else self.defaults[key]
-            self.public_values[prefix + key] = effective[key]
+            if resolve_account or legacy or key in {"timeout", "max_attempts"}:
+                self.public_values[prefix + key] = effective[key]
         if secret_id:
             self.secret_sources[secret_id] = secret_source
         if secret is not None:

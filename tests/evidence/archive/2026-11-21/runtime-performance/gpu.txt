@@ -1,3 +1,0 @@
-PyTorch 2.10.0+cu128, CUDA 12.8, NVIDIA GeForce RTX 5060 Laptop GPU, CPU threads 16
-cpu    11.45 ms  32 条查询，每条 5 个匹配
-cuda    6.56 ms  32 条查询，每条 5 个匹配

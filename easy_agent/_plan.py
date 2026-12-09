@@ -11,12 +11,15 @@ from collections import deque
 from dataclasses import dataclass, field
 import inspect
 from types import UnionType
-from typing import Any, Mapping, NamedTuple, Union, get_args, get_origin, get_type_hints
+from typing import Any, Mapping, NamedTuple, TYPE_CHECKING, Union, get_args, get_origin, get_type_hints
 
 from .config import ConfigSnapshot
 from .errors import _safe_error, GraphValidationError, UnsupportedFeatureError
 from .hub import _HubContract
-from .node import _ApprovalSpec, _ReceiveRule, _RouteRule
+from .node import Node, _ApprovalSpec, _ReceiveRule, _RouteRule
+
+if TYPE_CHECKING:
+    from .graph_node import GraphNode, _NodeScope
 
 
 _JSON_TYPES: dict[Any, str] = {
@@ -137,14 +140,28 @@ def _compile_function(tool: Any, name: str) -> tuple[tuple[_ToolParameter, ...],
 class _Edge:
     source: str
     target: str
-    output: int | None = None
+    output: str | int | None = None
     input: str | None = None
+
+
+@dataclass(frozen=True)
+class _Slot:
+    node_id: str
+    port: str | int | None = None
+
+    @property
+    def result_key(self) -> str:
+        if self.port is None:
+            return self.node_id
+        port = f"out_{self.port}" if isinstance(self.port, int) else self.port
+        return f"{self.node_id}:{port}"
 
 
 @dataclass(frozen=True)
 class _JoinPlan:
     sources: tuple[tuple[str, str], ...]
     automatic: bool
+    unpack_single: bool = False
     source_tokens: frozenset[str] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -170,6 +187,11 @@ class _NodePlan(NamedTuple):
     approval: _ApprovalSpec | None = None
     async_process: bool = False
     replay_safe: bool = False
+    inline: bool = False
+    declaration_id: str | None = None
+    propagate_skips: bool = False
+    relay: bool = False
+    skip_deliveries: tuple[_Edge, ...] | None = None
 
     @property
     def targets(self) -> tuple[str | None, ...]:
@@ -182,6 +204,9 @@ class _Plan:
     start_ids: tuple[str, ...]
     end_ids: tuple[str, ...] | None
     config: ConfigSnapshot
+    start_slots: tuple[_Slot, ...]
+    end_slots: tuple[_Slot, ...] | None
+    declarations: Mapping[str, Node]
     conditional: bool = False
     priority: Mapping[str, int] | None = None
 
@@ -193,3 +218,10 @@ class _Topology:
     conditional: bool
     has_cycle: bool
     priority: Mapping[str, int] | None
+    start_slots: tuple[_Slot, ...]
+    end_slots: tuple[_Slot, ...] | None
+    declarations: Mapping[str, Node]
+    routed: bool
+    scopes: Mapping[str, _NodeScope] = field(default_factory=dict)
+    groups: Mapping[GraphNode, frozenset[str]] = field(default_factory=dict)
+    contains_cycle: bool = False

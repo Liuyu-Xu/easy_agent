@@ -1,11 +1,12 @@
-"""Minimal non-streaming DeepSeek adapter and private per-task context."""
+"""OpenAI-compatible Chat Completions and private per-attempt context."""
 
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 from time import perf_counter
 from typing import Any, Awaitable, Callable, Mapping
@@ -13,6 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .config import _valid_api_key
 from .errors import (
     _AttemptDeadlineExpired,
     _safe_error,
@@ -23,6 +25,9 @@ from .errors import (
 )
 from .info import Info, plain_data
 from .hub import _HubContract
+from ._json import load_object
+from ._sse import _read_chat_sse
+from ._stream import _token_stream
 
 
 @dataclass(frozen=True)
@@ -38,13 +43,17 @@ class ModelAttempt:
     event_store: Any = field(repr=False)
     task: asyncio.Task = field(repr=False)
     consume_model_request: Callable[[Callable[[], None]], Awaitable[None]] = field(repr=False)
-    clients: _ModelClients = field(repr=False)
+    clients: Callable[[], _ModelClients] = field(repr=False)
     hub_contract: _HubContract | None = None
     tool_runner: Any = field(default=None, repr=False)
     tool_specs: Any = field(default=None, repr=False)
+    map_runner: Any = field(default=None, repr=False)
+    is_running: Callable[[], bool] = field(default=lambda: True, repr=False)
+    declaration_id: str | None = None
 
 
 _ATTEMPT: ContextVar[ModelAttempt | None] = ContextVar("easy_agent_model_attempt", default=None)
+_CLIENT_POOLS = ContextVar("easy_agent_client_pools", default={})
 
 
 @contextmanager
@@ -84,28 +93,50 @@ def validate_model_config(
     require_secret: bool,
     hub_contract: _HubContract | None = None,
 ) -> str:
-    if config.get("provider") not in {None, "deepseek"}:
-        raise _safe_error(UnsupportedFeatureError, "最小内置适配器仅支持 provider='deepseek'")
-    if output_schema not in {None, str} and not (hub_contract is not None and output_schema is dict):
-        raise _safe_error(UnsupportedFeatureError, "内置适配器仅支持字符串输出和固定 Hub 输出契约")
+    if config.get("provider") not in {None, "deepseek", "openai_compatible"}:
+        raise _safe_error(UnsupportedFeatureError, "内置模型支持 deepseek 或 openai_compatible")
+    if output_schema not in {None, str, dict} and not (
+        callable(getattr(output_schema, "model_validate", None))
+        and callable(getattr(output_schema, "model_json_schema", None))
+    ):
+        raise _safe_error(UnsupportedFeatureError, "模型输出 Schema 须为 str、dict 或 Pydantic 对象模型")
     if not isinstance(config.get("model"), str) or not config["model"].strip():
         raise _safe_error(ConfigurationError, "内置模型节点缺少有效 model")
     url = endpoint_url(config.get("base_url"))
     temperature = config.get("temperature")
     if not 0 <= temperature <= 2:
         raise _safe_error(ConfigurationError, "内置模型 temperature 必须是 0 到 2 的有限数值")
-    if require_secret and (
-        not isinstance(api_key, str) or not api_key
-        or api_key != api_key.strip() or "\r" in api_key or "\n" in api_key
-    ):
+    if require_secret and not _valid_api_key(api_key):
         raise _safe_error(ConfigurationError, "内置模型节点缺少有效 API 密钥，请检查 api_key_env 和 env_file")
     return url
 
 
-def _client() -> httpx.AsyncClient:
+def _structured_format(schema, provider):
+    if schema in {None, str}:
+        return None, None
+    if schema is dict:
+        return {"type": "json_object"}, "Return a JSON object."
+    try:
+        shape = schema.model_json_schema()
+        if not isinstance(shape, dict):
+            raise TypeError()
+        resolved = shape
+        if "$ref" in shape:
+            resolved = shape.get("$defs", {}).get(shape["$ref"].removeprefix("#/$defs/"), {})
+        if resolved.get("type") != "object":
+            raise TypeError()
+        rendered = json.dumps(shape, ensure_ascii=True, sort_keys=True, allow_nan=False)
+    except Exception:
+        raise _safe_error(ConfigurationError, "模型输出 Schema 必须能导出 JSON 对象定义") from None
+    if provider == "openai_compatible":
+        return {"type": "json_schema", "json_schema": {"name": "response", "schema": shape}}, None
+    return {"type": "json_object"}, "Return a JSON object that follows this schema.\n" + rendered
+
+
+def _client(*, trust_env: bool = False) -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        transport=httpx.AsyncHTTPTransport(retries=0),
         follow_redirects=False,
+        trust_env=trust_env,
     )
 
 
@@ -114,19 +145,80 @@ class _ModelClients:
         self._clients = {}
         self._stack = AsyncExitStack()
         self._lock = asyncio.Lock()
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._leases = 0
+        self._closing = False
+        self.loop = asyncio.get_running_loop()
 
-    async def get(self, key):
+    def acquire(self):
+        if self._closing or asyncio.get_running_loop() is not self.loop:
+            return False
+        self._leases += 1
+        self._idle.clear()
+        return True
+
+    def release(self):
+        self._leases -= 1
+        if not self._leases:
+            self._idle.set()
+
+    async def get(self, key, *, trust_env=False):
         async with self._lock:
             client = self._clients.get(key)
             if client is None:
-                client = await self._stack.enter_async_context(_client())
+                client = await self._stack.enter_async_context(_client(trust_env=True) if trust_env else _client())
                 self._clients[key] = client
             return client
 
     async def close(self):
+        self._closing = True
+        await self._idle.wait()
         async with self._lock:
             await self._stack.aclose()
             self._clients.clear()
+
+
+class _ModelClientScope:
+    def __init__(self, loop):
+        self.loop = loop
+        self.pool = None
+        self.closing = False
+
+    def acquire(self):
+        if self.closing or asyncio.get_running_loop() is not self.loop:
+            return None
+        if self.pool is None:
+            self.pool = _ModelClients()
+        self.pool.acquire()
+        return self.pool
+
+    async def close(self):
+        self.closing = True
+        if self.pool is not None:
+            await self.pool.close()
+
+
+@asynccontextmanager
+async def _amodel_session(graph_id):
+    pools = _CLIENT_POOLS.get()
+    current = pools.get(graph_id)
+    if current is not None and current.loop is asyncio.get_running_loop() and not current.closing:
+        yield
+        return
+    scope = _ModelClientScope(asyncio.get_running_loop())
+    token = _CLIENT_POOLS.set({**pools, graph_id: scope})
+    try:
+        yield
+    finally:
+        _CLIENT_POOLS.reset(token)
+        await asyncio.shield(asyncio.create_task(scope.close()))
+
+
+def _clients_for(graph_id):
+    scope = _CLIENT_POOLS.get().get(graph_id)
+    pool = scope.acquire() if scope is not None else None
+    return (pool, True) if pool is not None else (_ModelClients(), False)
 
 
 def _event(context: ModelAttempt, event_type: str, data: dict[str, Any]) -> None:
@@ -140,6 +232,7 @@ def _event(context: ModelAttempt, event_type: str, data: dict[str, Any]) -> None
 
 _RETRYABLE_HTTP_STATUS = frozenset({408, 409, 425, 429})
 _MAX_TOOL_ROUNDS = 64
+_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 
 def _failure(message: str, *, retryable: bool = False) -> NodeExecutionError:
@@ -169,13 +262,14 @@ def _usage(payload: dict[str, Any], maximum: int) -> dict[str, int | None] | Non
     return safe_usage
 
 
-def _tool_calls(message: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _tool_calls(message: Mapping[str, Any], round_index: int) -> list[dict[str, Any]]:
     raw = message.get("tool_calls")
     if not raw:
         return []
     if not isinstance(raw, list):
         raise _failure("模型响应中的 tool_calls 结构非法")
     calls: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for index, item in enumerate(raw):
         if not isinstance(item, dict) or item.get("type") not in {None, "function"}:
             raise _failure("模型响应中的 tool_calls 结构非法")
@@ -192,7 +286,10 @@ def _tool_calls(message: Mapping[str, Any]) -> list[dict[str, Any]]:
             raise _failure("模型响应中的工具参数非法")
         call_id = item.get("id")
         if not isinstance(call_id, str) or not call_id:
-            call_id = f"call_{index}"
+            call_id = f"call_{round_index}_{index}"
+        if call_id in seen:
+            raise _failure("同一轮模型响应包含重复工具调用 ID")
+        seen.add(call_id)
         calls.append({
             "id": call_id,
             "type": "function",
@@ -201,7 +298,7 @@ def _tool_calls(message: Mapping[str, Any]) -> list[dict[str, Any]]:
     return calls
 
 
-def _parse_payload(payload: Any, maximum: int) -> dict[str, Any]:
+def _parse_payload(payload: Any, maximum: int, round_index: int = 1) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise _failure("模型响应不是合法的 Chat Completions 对象")
     choices = payload.get("choices")
@@ -213,7 +310,7 @@ def _parse_payload(payload: Any, maximum: int) -> dict[str, Any]:
         raise _failure("模型响应缺少 message")
     usage = _usage(payload, maximum)
     reported = payload.get("model")
-    calls = _tool_calls(message)
+    calls = _tool_calls(message, round_index)
     finish_reason = choice.get("finish_reason")
     content = message.get("content")
     if calls:
@@ -234,27 +331,71 @@ def _parse_payload(payload: Any, maximum: int) -> dict[str, Any]:
 
 
 async def _post(context: ModelAttempt, url: str, body: dict[str, Any]):
+    stream = body["stream"]
     try:
-        client = await context.clients.get((context.config.get("_secret_id"), url))
+        trust_env = context.config.get("trust_env", False)
+        fingerprint = sha256(context.api_key.encode("utf-8")).digest()
+        account = context.config.get("_secret_id"), fingerprint, url, trust_env
+        client = await context.clients().get(account, trust_env=trust_env)
         remaining = context.deadline - perf_counter()
         if remaining <= 0:
             raise _AttemptDeadlineExpired()
-        return await client.post(
-            url, json=body,
-            headers={"Authorization": "Bearer " + context.api_key},
+        async with client.stream(
+            "POST", url, json=body,
+            headers={"Authorization": "Bearer " + context.api_key, "Accept-Encoding": "identity"},
             timeout=remaining,
-        )
+        ) as response:
+            if response.status_code != 200:
+                return httpx.Response(response.status_code)
+            if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                raise _failure("模型响应采用了未请求的内容编码")
+            chunks = _bounded_chunks(response, context.deadline)
+            if stream:
+                if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/event-stream":
+                    raise _failure("模型响应不是 SSE 流")
+                emit = _token_stream(context.run_id)
+                round_index = len([message for message in body["messages"] if message["role"] == "assistant"]) + 1
+
+                async def delta(text):
+                    if not context.is_running():
+                        raise asyncio.CancelledError()
+                    if emit is not None:
+                        await emit(context.node_id, context.node_execution_id, context.attempt, round_index, text)
+
+                try:
+                    payload = await _read_chat_sse(chunks, delta)
+                except (ValueError, TypeError, RecursionError):
+                    raise _failure("模型 SSE 响应无效或中途结束") from None
+                return httpx.Response(200, json=payload)
+            payload = bytearray()
+            async for chunk in chunks:
+                payload.extend(chunk)
+            return httpx.Response(200, content=bytes(payload))
     except httpx.TimeoutException:
         if perf_counter() >= context.deadline:
             raise _AttemptDeadlineExpired() from None
-        raise _failure("模型 HTTP 阶段超时", retryable=True) from None
+        raise _failure("模型 HTTP 阶段超时", retryable=not stream) from None
+    except httpx.InvalidURL:
+        raise _failure("模型 HTTP 地址无效") from None
     except httpx.HTTPError:
-        raise _failure("模型 HTTP 传输失败", retryable=True) from None
+        raise _failure("模型 HTTP 传输失败", retryable=not stream) from None
+
+
+async def _bounded_chunks(response, deadline):
+    total = 0
+    async for chunk in response.aiter_bytes():
+        if perf_counter() >= deadline:
+            raise _AttemptDeadlineExpired()
+        total += len(chunk)
+        if total > _MAX_RESPONSE_BYTES:
+            raise _failure("模型响应超过字节上限")
+        yield chunk
 
 
 async def call_model(info: Info, node_id: str) -> Info:
     context = _ATTEMPT.get()
-    if context is None or context.node_id != node_id or context.task is not asyncio.current_task():
+    if (context is None or (context.declaration_id or context.node_id) != node_id
+            or context.task is not asyncio.current_task()):
         raise _safe_error(UnsupportedFeatureError, "内置 Node.process 必须由 Graph 的当前尝试调用")
     config = context.config
     url = config.get("_model_url")
@@ -264,7 +405,11 @@ async def call_model(info: Info, node_id: str) -> Info:
             api_key=context.api_key, require_secret=True,
             hub_contract=context.hub_contract,
         )
-    system = "\n\n".join(config[name] for name in ("role", "prompt") if config.get(name))
+    provider = config.get("provider") or "deepseek"
+    response_format, instruction = (None, None) if context.hub_contract is not None else (
+        config.get("_structured_output") or _structured_format(context.output_schema, provider)
+    )
+    system = "\n\n".join(filter(None, (config.get("role"), config.get("prompt"), instruction)))
     messages: list[dict[str, Any]] = []
     if system:
         messages.append({"role": "system", "content": system})
@@ -273,6 +418,7 @@ async def call_model(info: Info, node_id: str) -> Info:
     )
     messages.append({"role": "user", "content": user})
     budget = int(config["max_output_tokens"])
+    stream = _token_stream(context.run_id) is not None
     rounds = 0
     while True:
         rounds += 1
@@ -284,18 +430,26 @@ async def call_model(info: Info, node_id: str) -> Info:
             "model": config["model"], "messages": messages,
             "temperature": config["temperature"],
             "max_tokens": budget,
-            "stream": False, "thinking": {"type": "disabled"},
+            "stream": stream,
         }
+        if provider == "deepseek":
+            body["thinking"] = {"type": "disabled"}
+        if response_format is not None:
+            body["response_format"] = response_format
+        if stream:
+            body["stream_options"] = {"include_usage": True}
         if context.tool_specs:
             body["tools"] = context.tool_specs
         def mark_request_started():
             _event(context, "ModelRequestStarted", {
-                "requested_model": config["model"], "thinking": "disabled",
-                "stream": False, "max_output_tokens": budget, "round": rounds,
+                "requested_model": config["model"], "thinking": "disabled" if provider == "deepseek" else None,
+                "stream": stream, "max_output_tokens": budget, "round": rounds,
             })
 
         await context.consume_model_request(mark_request_started)
         response = await _post(context, url, body)
+        if not context.is_running():
+            raise asyncio.CancelledError()
         if response.status_code != 200:
             retryable = (
                 response.status_code in _RETRYABLE_HTTP_STATUS
@@ -308,7 +462,7 @@ async def call_model(info: Info, node_id: str) -> Info:
             payload = response.json()
         except ValueError:
             raise _failure("模型响应不是合法 JSON") from None
-        parsed = _parse_payload(payload, budget)
+        parsed = _parse_payload(payload, budget, rounds)
         completion = (parsed["usage"] or {}).get("completion_tokens")
         if completion is not None:
             budget -= completion
@@ -321,10 +475,14 @@ async def call_model(info: Info, node_id: str) -> Info:
         })
         calls = parsed["calls"]
         if not calls:
-            return Info(
-                parsed["content"] if context.hub_contract is None
-                else context.hub_contract.parse(parsed["content"])
-            )
+            if context.hub_contract is not None:
+                return Info(context.hub_contract.parse(parsed["content"]))
+            if response_format is None:
+                return Info(parsed["content"])
+            try:
+                return Info(load_object(parsed["content"]))
+            except (ValueError, TypeError, RecursionError):
+                raise _failure("模型输出不是有效的 JSON 对象") from None
         if context.tool_runner is None:
             raise _safe_error(UnsupportedFeatureError, "该节点不具备内部工具执行入口")
         if completion is None:
@@ -339,8 +497,8 @@ async def call_model(info: Info, node_id: str) -> Info:
             "content": parsed["content"],
             "tool_calls": calls,
         })
-        for call in calls:
-            tool_content = await context.tool_runner(call)
+        results = await context.tool_runner(calls)
+        for call, tool_content in zip(calls, results):
             messages.append({
                 "role": "tool", "tool_call_id": call["id"], "content": tool_content,
             })

@@ -6,13 +6,13 @@ from dataclasses import dataclass
 import inspect
 import os
 from types import MappingProxyType
-from typing import Any, Mapping, TYPE_CHECKING
+from typing import Any, Callable, Mapping, TYPE_CHECKING
 from uuid import uuid4
 import weakref
 
 from .errors import _safe_error, GraphValidationError, OwnershipError, UnsupportedFeatureError
 from .info import Info
-from .config import _resolve_attempts, _UNSET, _validate_config_value, normalize_env_file
+from .config import _normalize_name_set, _resolve_attempts, _UNSET, _validate_config_value, normalize_env_file
 from ._definition import DEFINITION_LOCK, definition_locked, definition_view, editor_identity
 
 if TYPE_CHECKING:
@@ -24,7 +24,7 @@ _DEFINITION_FIELDS = frozenset({
     "env_file", "model", "provider", "base_url", "prompt", "role", "temperature",
     "max_output_tokens", "input_token_budget", "tools", "input_schema",
     "output_schema", "timeout", "max_attempts", "retry", "max_parallelism",
-    "required_permissions", "api_key_env", "replay_safe", "_node_id", "_name",
+    "required_permissions", "api_key_env", "replay_safe", "process", "_node_id", "_name", "_declared_name",
     "_owner_ref", "_owner_identity", "_outgoing", "_route_rule",
     "_receive_rule", "_approval_spec", "tool_name", "description", "side_effect",
 })
@@ -89,6 +89,8 @@ class Node:
         self,
         task: str | None = None,
         *,
+        name: str | None = None,
+        process: Callable[[Info[Any]], Any] | None = None,
         env_file: str | os.PathLike[str] | None = None,
         model: str | None = None,
         provider: str | None = None,
@@ -111,12 +113,29 @@ class Node:
         approval_expires_in: float | None = None,
         replay_safe: bool = False,
     ) -> None:
+        if name is not None and (not isinstance(name, str) or not name.isidentifier() or name.startswith("_")):
+            raise ValueError("Node 名称必须是公开标识符")
+        if process is not None:
+            from .tools import Tool
+
+            if type(self).process not in (Node.process, Tool.process):
+                raise ValueError("子类已经实现 process(info)")
+            if any(value is not None for value in (task, prompt, role, tools, approval_permission)):
+                raise ValueError("process 不能与 task、prompt、role、tools 或审批同时声明")
+            if not callable(process):
+                raise TypeError("process 必须可调用")
+            try:
+                inspect.signature(process).bind(object())
+            except (TypeError, ValueError):
+                raise TypeError("process 必须能接受单个位置参数 Info") from None
+            if not inspect.iscoroutinefunction(process) and inspect.iscoroutinefunction(process.__call__):
+                process = process.__call__
         if approval_expires_in is not None and approval_permission is None:
             raise ValueError("approval_expires_in 须指定 approval_permission")
         approval = None
         if approval_permission is not None:
             if (task is not None or prompt is not None or role is not None or tools
-                    or type(self).process is not Node.process):
+                    or getattr(self.process, "__func__", None) is not Node.process):
                 raise ValueError("审批节点不能同时配置模型任务、工具或自定义 process")
             approval = _ApprovalSpec(approval_permission, approval_expires_in)
         if task is not None:
@@ -153,12 +172,15 @@ class Node:
         self.replay_safe = replay_safe
         self._node_id = uuid4().hex
         self._name: str | None = None
+        self._declared_name = name
         self._owner_ref: weakref.ReferenceType[Graph] | None = None
         self._owner_identity: str | None = None
         self._outgoing: list[str] = []
         self._route_rule: _RouteRule | None = None
         self._receive_rule: _ReceiveRule | None = None
         self._approval_spec = approval
+        if process is not None:
+            self.process = process
         object.__setattr__(self, "_initializing", False)
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -169,13 +191,18 @@ class Node:
         elif name == "tools":
             value = tuple(value or ())
         elif name == "required_permissions":
-            value = frozenset(value or ())
+            value = _normalize_name_set(name, value)
         with DEFINITION_LOCK:
             self._assign_definition(name, value)
 
     def _assign_definition(self, name: str, value: Any) -> None:
         if not getattr(self, "_initializing", True):
             self._ensure_mutable()
+            if self._approval_spec is not None and (
+                name == "process" or name in {"prompt", "role"} and value is not None
+                or name == "tools" and value
+            ):
+                raise ValueError("审批节点不能同时配置模型任务、工具或自定义 process")
             if name == "tools" and self.owner is not None:
                 self.owner._touch_nodes(*(tool for tool in value if isinstance(tool, Node)))
         if name in {"input_schema", "output_schema"}:
@@ -197,7 +224,8 @@ class Node:
     def __delattr__(self, name: str) -> None:
         if not getattr(self, "_initializing", True):
             self._ensure_mutable()
-        if name in self._declaration_fields or name in {"_initializing", "_definition_leases", "_definition_editor"}:
+        if (name in self._declaration_fields and name != "process"
+                or name in {"_initializing", "_definition_leases", "_definition_editor"}):
             raise AttributeError(f"Node 的框架字段 {name} 不能删除；请使用允许的赋值清空配置")
         object.__delattr__(self, name)
 
@@ -227,7 +255,7 @@ class Node:
 
     @property
     def name(self) -> str | None:
-        return self._name
+        return self._name or self._declared_name
 
     @property
     def owner(self) -> "Graph | None":
@@ -275,6 +303,9 @@ class Node:
         owner = self._require_owner()
         if hasattr(self, "_hub_contract") or any(hasattr(target, "_hub_contract") for target in targets):
             raise _safe_error(GraphValidationError, "连接 Hub 必须通过 involve 显式指定端口")
+        if not getattr(self, "_single_channel", True) or any(not getattr(target, "_single_channel", True)
+                                                             for target in targets):
+            raise _safe_error(GraphValidationError, "多通道 GraphNode 必须通过 involve 显式指定端口")
         if self._route_rule is not None:
             raise _safe_error(GraphValidationError, "同一个节点不能同时声明普通下游和 route")
         normalized: list[str] = list(self._outgoing) if append else []
@@ -317,6 +348,8 @@ class Node:
     ) -> None:
         self._ensure_mutable()
         owner = self._require_owner()
+        if not getattr(self, "_single_channel", True):
+            raise _safe_error(GraphValidationError, "多通道 GraphNode 不支持 route")
         if self._outgoing:
             raise _safe_error(GraphValidationError, "同一个节点不能同时声明 send_to 和 route")
         if self._route_rule is not None and not replace:
@@ -364,6 +397,8 @@ class Node:
     def _receive(self, *, mode: str, sources: tuple["Node", ...], replace: bool = False) -> None:
         self._ensure_mutable()
         owner = self._require_owner()
+        if not getattr(self, "_single_channel", True):
+            raise _safe_error(GraphValidationError, "多通道 GraphNode 不支持 receive")
         if self._receive_rule is not None and not replace:
             raise _safe_error(GraphValidationError, "节点已经声明 receive")
         if mode != "all":
@@ -377,6 +412,8 @@ class Node:
         for source in sources:
             if not isinstance(source, Node):
                 raise TypeError("receive 来源必须是 Node")
+            if not getattr(source, "_single_channel", True):
+                raise _safe_error(GraphValidationError, "多通道 GraphNode 必须按端口连接")
             if (
                 source.owner is not owner
                 or owner._nodes_by_id.get(source.id) is not source
@@ -404,6 +441,8 @@ class Node:
             return None
         if not isinstance(target, Node):
             raise TypeError("route 目标必须是同图 Node 或 graph.END")
+        if not getattr(target, "_single_channel", True):
+            raise _safe_error(GraphValidationError, "多通道 GraphNode 不能作为路由目标")
         if (
             target.owner is not owner
             or owner._nodes_by_id.get(target.id) is not target

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing, contextmanager
+from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, replace
 from functools import cached_property
 from hashlib import sha256
@@ -16,13 +16,16 @@ from pathlib import Path
 import sqlite3
 from threading import Lock, local
 from time import perf_counter, time
-from typing import Any, Literal, Mapping
+from types import MappingProxyType
+from typing import Any, Callable, Literal, Mapping
 
-from ._checkpoint import _delta, _dump, _expand, _msgpack, _unpack
+from ._checkpoint import _compress_snapshot, _delta, _dump, _expand, _msgpack, _read_snapshot, _unpack
+from ._run_lock import _claim_range
 from ._runtime import _ApprovalWait, _Retry, _RunState, _SyncLoop, _WorkItem
 from .errors import GraphValidationError, LoggingError, ResultError, _safe_error
 from .events import EventStore
 from .info import Info
+from .config import _validate_int
 
 
 _TERMINAL = frozenset({"SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"})
@@ -76,6 +79,9 @@ class RunStatus:
     error_type: str | None = None
     active_node: str | None = None
 
+    def __post_init__(self):
+        object.__setattr__(self, "budgets", MappingProxyType(dict(self.budgets)))
+
 
 @dataclass(frozen=True)
 class RunCheckpoint:
@@ -85,6 +91,9 @@ class RunCheckpoint:
     budgets: Mapping[str, int]
     error_type: str | None
 
+    def __post_init__(self):
+        object.__setattr__(self, "budgets", MappingProxyType(dict(self.budgets)))
+
 
 def _snapshot(state: _RunState, outputs: tuple[Info[Any], ...], known: set[str]):
     infos = {info.id: info for info in outputs if info.id not in known}
@@ -92,14 +101,19 @@ def _snapshot(state: _RunState, outputs: tuple[Info[Any], ...], known: set[str])
     def ref(info):
         if info is None:
             return None
-        if info.id not in known:
-            infos.setdefault(info.id, info)
-        return info.id
+        info_id = info.id
+        if info_id not in known:
+            infos.setdefault(info_id, info)
+        return info_id
 
     def work(item):
-        if item is not None:
-            ref(item.info)
-            return item.checkpoint_data
+        # Work items are frozen. Snapshots can share their encoded fields
+        # without rebuilding the entire ready queue for every logical step.
+        fields = item._checkpoint_fields
+        info_id = fields["info"]
+        if info_id not in known:
+            infos.setdefault(info_id, item.info)
+        return fields
 
     now, monotonic = time(), perf_counter()
     claimed = tuple(state.claimed.values())
@@ -131,6 +145,10 @@ def _snapshot(state: _RunState, outputs: tuple[Info[Any], ...], known: set[str])
     }
     if len(claimed) > 1:
         snapshot["claimed_tail"] = [work(item) for item in claimed[1:]]
+    if state.start_inputs:
+        snapshot["start_inputs"] = [ref(info) for info in state.start_inputs]
+    if state.pending_start_nodes is not None:
+        snapshot["pending_start_nodes"] = list(state.pending_start_nodes)
     return snapshot, infos
 
 
@@ -143,6 +161,7 @@ def _restore(plan, run_id, status, snapshot, events, read_info) -> _RunState:
 
     now, monotonic = time(), perf_counter()
     waiting = snapshot["waiting"]
+    pending_start_nodes = snapshot.get("pending_start_nodes")
     claimed = [work(item) for item in (snapshot["claimed"], *snapshot.get("claimed_tail", ())) if item]
     delayed = [
         _Retry(work(item), monotonic + max(0.0, wall_time - now), delay, i)
@@ -152,6 +171,8 @@ def _restore(plan, run_id, status, snapshot, events, read_info) -> _RunState:
     return _RunState(
         plan, run_id, events, **snapshot["budgets"], status=status,
         ready=deque(work(item) for item in snapshot["ready"]),
+        start_inputs=tuple(ref(info_id) for info_id in snapshot.get("start_inputs", ())),
+        pending_start_nodes=tuple(pending_start_nodes) if pending_start_nodes is not None else None,
         claimed={item.execution_id: item for item in claimed},
         delayed=delayed,
         waiting=(
@@ -186,6 +207,21 @@ def _snapshot_info_ids(snapshot):
     for _, info_id in chain(snapshot["candidates"], snapshot["joined_infos"]):
         yield info_id
     yield from snapshot["outputs"]
+    yield from snapshot.get("start_inputs", ())
+
+
+def _pending_node_ids(snapshot):
+    yield from snapshot.get("pending_start_nodes", ())
+    if snapshot["waiting"] is not None:
+        yield snapshot["waiting"]["item"]["node_id"]
+    yield from (item["node_id"] for item in snapshot["ready"])
+    yield from (item["node_id"] for item, _, _ in snapshot["delayed"])
+
+
+@dataclass(frozen=True)
+class _InheritedInfos:
+    run_id: str
+    roots: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -193,16 +229,18 @@ class _CheckpointWrite:
     run_id: str
     status: str
     image: dict[str, Any]
-    info_rows: tuple[tuple[str, str, str | bytes], ...]
-    event_rows: tuple[tuple[str, int, str | bytes], ...]
+    info_rows: tuple[tuple[str, str, str | bytes, str], ...]
+    event_rows: tuple[tuple, ...]
     config_rows: tuple[tuple[str, str], ...]
     history: bool
     create: tuple | None
     before: tuple[_CheckpointWrite, ...] = ()
+    inherited: _InheritedInfos | None = None
+    encode_snapshot: Callable[[dict], str | bytes] = _dump
 
     @cached_property
-    def snapshot(self) -> str:
-        return _dump(self.image)
+    def snapshot(self) -> str | bytes:
+        return self.encode_snapshot(self.image)
 
 
 class _StoreWriter:
@@ -250,22 +288,24 @@ class _SyncSession:
         self.writer = store._write_session()
         self.runner = None
 
-    def run(self, coroutine):
+    def get_runner(self):
         if self.runner is None:
             runner = _SyncLoop()
             try:
                 runner.run(self.writer.__aenter__())
             except BaseException:
-                coroutine.close()
                 runner.close()
                 raise
             self.runner = runner
-        return self.runner.run(coroutine)
+        return self.runner
 
     def close(self):
         if self.runner is not None:
             with closing(self.runner) as runner:
-                runner.run(self.writer.__aexit__(None, None, None))
+                try:
+                    runner.close_streams()
+                finally:
+                    runner.run(self.writer.__aexit__(None, None, None))
 
 
 def _wal_fixed(version: tuple[int, ...]) -> bool:
@@ -277,15 +317,28 @@ def _wal_fixed(version: tuple[int, ...]) -> bool:
 class RunStore:
     """SQLite storage on one host. The database contains the workflow's Info data."""
 
-    def __init__(self, path: str | Path, *, codec: Literal["json", "msgpack"] = "json") -> None:
+    def __init__(
+        self, path: str | Path, *, codec: Literal["json", "msgpack"] = "json",
+        sync_mode: Literal["full", "normal"] = "full", busy_timeout_ms: int = 5000,
+        snapshot_compression_threshold: int | None = None,
+    ) -> None:
         if codec not in ("json", "msgpack"):
             raise ValueError("codec 必须是 json 或 msgpack")
+        if sync_mode not in ("full", "normal"):
+            raise ValueError("sync_mode 必须是 full 或 normal")
+        _validate_int("busy_timeout_ms", busy_timeout_ms, minimum=0)
+        if busy_timeout_ms > 2**31 - 1:
+            raise ValueError("busy_timeout_ms 超出 SQLite 支持的范围")
+        if snapshot_compression_threshold is not None:
+            _validate_int("snapshot_compression_threshold", snapshot_compression_threshold)
+        self._sync_mode = sync_mode.upper()
+        self._busy_timeout_ms = busy_timeout_ms
+        self._compression_threshold = snapshot_compression_threshold
         self._msgpack = _msgpack() if codec == "msgpack" else None
         self.path = Path(path).resolve()
         new_database = not self.path.exists()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._locks = self.path.with_name(self.path.name + ".locks")
-        self._locks.mkdir(exist_ok=True)
+        self._lock_path = self.path.with_name(self.path.name + ".lock")
         self._connections = local()
         self._writer_lock = Lock()
         self._writer = None
@@ -300,10 +353,12 @@ class RunStore:
                 );
                 CREATE TABLE IF NOT EXISTS easy_agent_run_infos (
                     run_id TEXT NOT NULL, info_id TEXT NOT NULL, data TEXT NOT NULL,
+                    parents TEXT,
                     PRIMARY KEY (run_id, info_id)
                 );
                 CREATE TABLE IF NOT EXISTS easy_agent_events (
                     run_id TEXT NOT NULL, sequence INTEGER NOT NULL, data TEXT NOT NULL,
+                    category TEXT, event_type TEXT, node_id TEXT, node_execution_id TEXT,
                     PRIMARY KEY (run_id, sequence)
                 );
                 CREATE TABLE IF NOT EXISTS easy_agent_event_configs (
@@ -315,6 +370,24 @@ class RunStore:
                     PRIMARY KEY (run_id, checkpoint_id)
                 );
             """)
+            self._migrate_columns(connection)
+
+    @staticmethod
+    def _migrate_columns(connection):
+        required = {"easy_agent_run_infos": ("parents",),
+                    "easy_agent_events": ("category", "event_type", "node_id", "node_execution_id")}
+
+        def missing():
+            for table, names in required.items():
+                existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+                yield from ((table, name) for name in names if name not in existing)
+
+        if any(missing()):
+            connection.execute("BEGIN IMMEDIATE")
+            for table, name in missing():
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT")
+        connection.execute("CREATE INDEX IF NOT EXISTS easy_agent_events_type ON easy_agent_events (run_id, event_type, sequence)")
+        connection.execute("CREATE INDEX IF NOT EXISTS easy_agent_events_node ON easy_agent_events (run_id, node_id, sequence)")
 
     @contextmanager
     def _session(self):
@@ -323,9 +396,11 @@ class RunStore:
             if current is not None:
                 yield current
                 return
-            with closing(sqlite3.connect(self.path)) as connection:
+            with closing(sqlite3.connect(self.path, timeout=self._busy_timeout_ms / 1000)) as connection:
                 connection.row_factory = sqlite3.Row
-                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute(f"PRAGMA synchronous={self._sync_mode}")
+                connection.execute("PRAGMA temp_store=MEMORY")
+                connection.execute("PRAGMA cache_size=-16000")
                 if connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete":
                     connection.execute("PRAGMA journal_mode=TRUNCATE").fetchone()
                 self._connections.current = connection
@@ -338,8 +413,25 @@ class RunStore:
 
     @contextmanager
     def _connect(self):
-        with self._session() as connection, connection:
-            yield connection
+        with self._session() as connection:
+            try:
+                with connection:
+                    yield connection
+            except BaseException:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
+
+    def __enter__(self):
+        context = self.session()
+        entered = context.__enter__()
+        if not hasattr(self._connections, "contexts"):
+            self._connections.contexts = []
+        self._connections.contexts.append(context)
+        return entered
+
+    def __exit__(self, *exception):
+        return self._connections.contexts.pop().__exit__(*exception)
 
     @contextmanager
     def session(self):
@@ -355,9 +447,17 @@ class RunStore:
                 finally:
                     del self._connections.sync_session
 
-    def _run_sync(self, coroutine):
+    def _active_sync_runner(self):
         session = getattr(self._connections, "sync_session", None)
-        return asyncio.run(coroutine) if session is None else session.run(coroutine)
+        return session.get_runner() if session is not None else None
+
+    def _run_sync(self, coroutine):
+        try:
+            runner = self._active_sync_runner()
+        except BaseException:
+            coroutine.close()
+            raise
+        return asyncio.run(coroutine) if runner is None else runner.run(coroutine)
 
     @asynccontextmanager
     async def _write_session(self):
@@ -382,18 +482,11 @@ class RunStore:
         if (not isinstance(run_id, str) or len(run_id) != 32
                 or any(char not in "0123456789abcdef" for char in run_id)):
             raise _safe_error(ResultError, "无效 run_id")
-        # A separate lock database uses the OS lifetime of the connection.
-        # The actual checkpoint database remains available to readers and writers.
-        try:
-            lock = sqlite3.connect(self._locks / run_id, timeout=0)
+        with ExitStack() as scope:
             try:
-                lock.execute("BEGIN IMMEDIATE")
-            except BaseException:
-                lock.close()
-                raise
-        except sqlite3.Error:
-            raise _safe_error(GraphValidationError, "运行正被推进或无法取得运行锁", run_id=run_id) from None
-        with closing(lock):
+                scope.enter_context(_claim_range(self._lock_path, run_id))
+            except OSError:
+                raise _safe_error(GraphValidationError, "运行正被推进或无法取得运行锁", run_id=run_id) from None
             yield
 
     def _load(self, run_id: str, *, include_snapshot: bool = True) -> dict[str, Any]:
@@ -406,35 +499,42 @@ class RunStore:
             raise _safe_error(ResultError, "运行记录不存在", run_id=run_id)
         record = dict(row)
         if include_snapshot:
-            record["snapshot"] = json.loads(record["snapshot"])
+            record["snapshot"] = _read_snapshot(record["snapshot"])
             if record["snapshot"].get("format") != 1:
                 raise _safe_error(ResultError, "运行检查点格式不兼容", run_id=run_id)
         record["options"] = json.loads(record["options"])
         return record
 
-    def _prepare(self, state, infos, events, known, *, create=None) -> _CheckpointWrite:
+    def _prepare(self, state, infos, events, known, *, create=None, inherited=None) -> _CheckpointWrite:
         keep_checkpoint = not state.claimed or state.status in _TERMINAL
         try:
             snapshot, records = _snapshot(state, infos, known)
-            if keep_checkpoint:
+            if keep_checkpoint and state.store_next_nodes:
                 pending = (*state.admitted.values(), *state.ready, *(retry.item for retry in state.delayed))
                 if state.waiting is not None:
                     pending = (state.waiting.item, *pending)
                 snapshot["next_nodes"] = [] if state.status in _TERMINAL else [
                     state.plan.nodes[item.node_id].name for item in pending
                 ]
-            info_rows = tuple((state.run_id, key, self._encode(info.to_dict())) for key, info in records.items())
+            info_rows = tuple(
+                (state.run_id, key, self._encode(info.to_dict()), _dump(info.parent_ids) if info.parent_ids else "[]")
+                for key, info in records.items()
+            )
             config_rows = {}
             event_rows = tuple(
-                (state.run_id, event["commit_sequence"], self._encode(_compact_event(event, config_rows)))
+                (state.run_id, event["commit_sequence"], self._encode(_compact_event(event, config_rows)),
+                 event["category"], event["event_type"], event["node_id"], event["node_execution_id"])
                 for event in events
             )
         except (TypeError, ValueError, RecursionError):
             raise _safe_error(LoggingError, "检查点数据无法序列化", run_id=state.run_id) from None
         return _CheckpointWrite(
             state.run_id, state.status, snapshot, info_rows, event_rows, tuple(config_rows.items()),
-            keep_checkpoint, create,
+            keep_checkpoint, create, inherited=inherited, encode_snapshot=self._encode_snapshot,
         )
+
+    def _encode_snapshot(self, value):
+        return _compress_snapshot(self._encode(value), self._compression_threshold)
 
     def _encode(self, value) -> str | bytes:
         if self._msgpack is not None:
@@ -452,6 +552,8 @@ class RunStore:
                 latest = self._latest_checkpoint(connection, write.run_id) if write.history else None
                 self._append_records(connection, (write,), latest)
                 return
+            if connection.in_transaction:
+                connection.rollback()
             connection.execute("BEGIN IMMEDIATE")
             latest = None
             if write.history or any(previous.history for previous in write.before):
@@ -487,13 +589,17 @@ class RunStore:
             "SELECT checkpoint_id, status, snapshot FROM easy_agent_run_checkpoints "
             "WHERE run_id = ? ORDER BY checkpoint_id DESC LIMIT 1", (run_id,),
         ).fetchone()
-        return (0, None, None) if row is None else (row[0], row[1], json.loads(row[2]))
+        return (0, None, None) if row is None else (row[0], row[1], _read_snapshot(row[2]))
 
     def _append_records(self, connection, writes, latest):
+        for write in writes:
+            if write.inherited is not None:
+                self._copy_lineage(connection, write.run_id, write.inherited)
         for statement, attr in (
-            ("INSERT OR IGNORE INTO easy_agent_run_infos VALUES (?, ?, ?)", "info_rows"),
+            ("INSERT OR IGNORE INTO easy_agent_run_infos (run_id, info_id, data, parents) VALUES (?, ?, ?, ?)", "info_rows"),
             ("INSERT OR IGNORE INTO easy_agent_event_configs VALUES (?, ?)", "config_rows"),
-            ("INSERT INTO easy_agent_events VALUES (?, ?, ?)", "event_rows"),
+            ("INSERT INTO easy_agent_events (run_id, sequence, data, category, event_type, node_id, node_execution_id) "
+             "VALUES (?, ?, ?, ?, ?, ?, ?)", "event_rows"),
         ):
             rows = [getattr(write, attr) for write in writes if getattr(write, attr)]
             if rows:
@@ -514,12 +620,29 @@ class RunStore:
         return checkpoint_id, status, image
 
     @staticmethod
-    def _history_rows(history):
+    def _copy_lineage(connection, branch_id, inherited):
+        connection.create_function("easy_agent_info_parents", 1, lambda raw: _dump(_unpack(raw)["parent_ids"]))
+        connection.execute("""
+            WITH RECURSIVE lineage(id) AS (
+                SELECT value FROM json_each(?)
+                UNION
+                SELECT parent.value
+                FROM lineage
+                JOIN easy_agent_run_infos AS item ON item.run_id = ? AND item.info_id = lineage.id
+                JOIN json_each(COALESCE(item.parents, easy_agent_info_parents(item.data))) AS parent
+            )
+            INSERT OR IGNORE INTO easy_agent_run_infos (run_id, info_id, data, parents)
+            SELECT ?, item.info_id, item.data, item.parents
+            FROM lineage
+            JOIN easy_agent_run_infos AS item ON item.run_id = ? AND item.info_id = lineage.id
+        """, (_dump(inherited.roots), inherited.run_id, branch_id, inherited.run_id))
+
+    def _history_rows(self, history):
         base_id, first = history[0]
         last_id = history[-1][0]
         for checkpoint_id, write in history:
             snapshot = (
-                _delta(base_id, first.image, write.image)
+                self._encode_snapshot(_delta(base_id, first.image, write.image))
                 if len(history) >= 8 and base_id < checkpoint_id < last_id else write.snapshot
             )
             yield write.run_id, checkpoint_id, write.status, snapshot
@@ -532,34 +655,49 @@ class RunStore:
             ).fetchone()
             if row is None:
                 raise _safe_error(ResultError, "运行中的检查点不存在", run_id=run_id)
-            snapshot = json.loads(row["snapshot"])
+            snapshot = _read_snapshot(row["snapshot"])
             if snapshot["format"] == 2:
+                if type(snapshot.get("base")) is not int or not 0 < snapshot["base"] < checkpoint_id:
+                    raise _safe_error(ResultError, "检查点增量基准无效", run_id=run_id)
                 anchor = connection.execute(
                     "SELECT snapshot FROM easy_agent_run_checkpoints WHERE run_id = ? AND checkpoint_id = ?",
                     (run_id, snapshot["base"]),
                 ).fetchone()
-                snapshot = _expand(snapshot, json.loads(anchor[0]) if anchor is not None else None)
+                snapshot = _expand(snapshot, _read_snapshot(anchor[0]) if anchor is not None else None)
         return row["status"], snapshot
 
     def history(self, run_id: str) -> tuple[RunCheckpoint, ...]:
         """List committed checkpoints, newest first."""
-        with self._connect() as connection:
+        with self._session() as connection:
             rows = connection.execute(
                 "SELECT checkpoint_id, status, snapshot FROM easy_agent_run_checkpoints "
                 "WHERE run_id = ? ORDER BY checkpoint_id", (run_id,),
             ).fetchall()
-        history = []
-        anchor = None
-        for row in rows:
-            snapshot = json.loads(row["snapshot"])
-            if snapshot["format"] == 2:
-                snapshot = _expand(snapshot, anchor)
-            else:
-                anchor = snapshot
-            history.append(RunCheckpoint(
-                row["checkpoint_id"], row["status"], tuple(snapshot["next_nodes"]),
-                snapshot["budgets"], snapshot["error_type"],
-            ))
+            history = []
+            anchor = anchor_id = names = None
+            for row in rows:
+                snapshot = _read_snapshot(row["snapshot"])
+                if snapshot["format"] == 2:
+                    if type(snapshot.get("base")) is not int or snapshot["base"] != anchor_id:
+                        raise _safe_error(ResultError, "检查点增量基准无效", run_id=run_id)
+                    snapshot = _expand(snapshot, anchor)
+                else:
+                    anchor = snapshot
+                    anchor_id = row["checkpoint_id"]
+                if "next_nodes" in snapshot:
+                    next_nodes = tuple(snapshot["next_nodes"])
+                elif row["status"] in _TERMINAL:
+                    next_nodes = ()
+                else:
+                    if names is None:
+                        names = self._load(run_id, include_snapshot=False)["options"].get("node_names", {})
+                    try:
+                        next_nodes = tuple(names[key] for key in _pending_node_ids(snapshot))
+                    except KeyError:
+                        raise _safe_error(ResultError, "检查点引用未知的节点", run_id=run_id) from None
+                history.append(RunCheckpoint(
+                    row["checkpoint_id"], row["status"], next_nodes, snapshot["budgets"], snapshot["error_type"],
+                ))
         return tuple(reversed(history))
 
     def _find_infos(self, run_id, info_ids, *, required=True):
@@ -639,22 +777,53 @@ class _CheckpointEvents(EventStore):
     def _write_event(self, _run_id: str, event: dict[str, Any]) -> None:
         self.pending.append(event)
 
+    def query(self, *, run_id, category=None, node_id=None, node_ids=None, node_execution_id=None, event_type=None,
+              offset=0, limit=100):
+        if offset < 0 or limit <= 0:
+            raise ValueError("offset 必须非负且 limit 必须为正数")
+        if node_ids is not None and not node_ids:
+            return []
+        filters = {"category": category, "node_id": node_id,
+                   "node_execution_id": node_execution_id, "event_type": event_type}
+        conditions = [(name, value) for name, value in filters.items() if value is not None]
+        try:
+            with self._store._session() as connection:
+                legacy = (conditions or node_ids is not None) and connection.execute(
+                    "SELECT 1 FROM easy_agent_events WHERE run_id = ? AND event_type IS NULL LIMIT 1", (run_id,),
+                ).fetchone() is not None
+                if legacy:
+                    return super().query(run_id=run_id, **filters, node_ids=node_ids, offset=offset, limit=limit)
+                where = "".join(f" AND {name} = ?" for name, _ in conditions)
+                arguments = [value for _, value in conditions]
+                if node_ids is not None:
+                    # Keep a single bound parameter for wide subgraphs.
+                    where += " AND node_id IN (SELECT value FROM json_each(?))"
+                    arguments.append(_dump(sorted(node_ids)))
+                return list(self._read_rows(connection, run_id, where + " ORDER BY sequence LIMIT ? OFFSET ?",
+                                            (*arguments, limit, offset)))
+        except Exception:
+            raise _safe_error(LoggingError, "无法读取运行日志", run_id=run_id) from None
+
     def _read_events(self, run_id: str):
-        with self._store._connect() as connection:
-            for row in connection.execute(
-                "SELECT sequence, data FROM easy_agent_events WHERE run_id = ? ORDER BY sequence", (run_id,),
-            ):
-                event = _unpack(row["data"])
-                if "run_id" in event:  # Full events from existing databases.
-                    yield event
-                    continue
-                digest = event.pop("config_digest", None)
-                if digest is not None:
-                    event["data"]["config"] = json.loads(connection.execute(
-                        "SELECT data FROM easy_agent_event_configs WHERE digest = ?", (digest,),
-                    ).fetchone()[0])
-                yield {
-                    **_EVENT_NULLS, "worker_id": "coordinator", "info_ids": [],
-                    "run_id": run_id, "trace_id": run_id,
-                    "local_sequence": row["sequence"], "commit_sequence": row["sequence"], **event,
-                }
+        with self._store._session() as connection:
+            yield from self._read_rows(connection, run_id, " ORDER BY sequence")
+
+    @staticmethod
+    def _read_rows(connection, run_id, suffix, arguments=()):
+        for row in connection.execute(
+            "SELECT sequence, data FROM easy_agent_events WHERE run_id = ?" + suffix, (run_id, *arguments),
+        ):
+            event = _unpack(row["data"])
+            if "run_id" in event:
+                yield event
+                continue
+            digest = event.pop("config_digest", None)
+            if digest is not None:
+                event["data"]["config"] = json.loads(connection.execute(
+                    "SELECT data FROM easy_agent_event_configs WHERE digest = ?", (digest,),
+                ).fetchone()[0])
+            yield {
+                **_EVENT_NULLS, "worker_id": "coordinator", "info_ids": [],
+                "run_id": run_id, "trace_id": run_id,
+                "local_sequence": row["sequence"], "commit_sequence": row["sequence"], **event,
+            }

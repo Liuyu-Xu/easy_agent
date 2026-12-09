@@ -75,11 +75,11 @@ class UnsupportedFeatureError(EasyAgentError):
     pass
 
 
-_ERROR_TYPES = frozenset({
+_ERROR_TYPES = (
     EasyAgentError, GraphValidationError, OwnershipError, InfoError, RoutingError,
     ResultError, NodeExecutionError, NodeTimeoutError, ExecutionLimitError,
     ConfigurationError, PermissionDeniedError, LoggingError, UnsupportedFeatureError,
-})
+)
 _FRAMEWORK_ORIGIN = object()
 
 
@@ -93,19 +93,19 @@ def _safe_error(
     Callers raise the returned exception ``from None`` at external boundaries.
     This is a text boundary, not isolation from code executing in this process.
     """
-    if cause is not None and type(cause) in _ERROR_TYPES:
-        error_type = type(cause)
+    retryable = False
+    kind = type(cause)
+    if any(kind is exact for exact in _ERROR_TYPES):
+        error_type = kind
         state = cause.__dict__
+        original = state.get('_framework_message')
         if (state.get('_framework_origin') is _FRAMEWORK_ORIGIN
-                and cause.args == (state.get('_framework_message'),)):
-            message = state['_framework_message']
+                and type(original) is str and len(cause.args) == 1
+                and type(cause.args[0]) is str and cause.args[0] == original):
+            message = original
+            retryable = state.get('_easy_agent_retryable') is True
     error = error_type(message, run_id=run_id)
     error._framework_origin = _FRAMEWORK_ORIGIN
     error._framework_message = message
-    if cause is not None:
-        # Only the adapter's private retry classification crosses this boundary;
-        # no third-party attribute or text is trusted or forwarded.
-        error._easy_agent_retryable = bool(
-            getattr(cause, "_easy_agent_retryable", False)
-        )
+    error._easy_agent_retryable = retryable
     return error

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import json
+import zlib
 
 from .errors import ConfigurationError, ResultError, _safe_error
 
@@ -23,6 +24,25 @@ def _msgpack():
 
 def _unpack(value):
     return _msgpack().unpackb(value) if isinstance(value, bytes) else json.loads(value)
+
+
+def _compress_snapshot(payload, threshold):
+    if threshold is None or len(payload) < threshold:
+        return payload
+    packed = isinstance(payload, bytes)
+    data = payload if packed else payload.encode("utf-8")
+    compressed = (b"\xc1M" if packed else b"\xc1J") + zlib.compress(data, level=3)
+    return compressed if len(compressed) < len(data) else payload
+
+
+def _read_snapshot(payload):
+    try:
+        if isinstance(payload, bytes) and payload[:2] in {b"\xc1M", b"\xc1J"}:
+            data = zlib.decompress(payload[2:])
+            return _unpack(data) if payload[1:2] == b"M" else json.loads(data)
+        return _unpack(payload)
+    except (ValueError, TypeError, zlib.error):
+        raise _safe_error(ResultError, "无法解码运行检查点") from None
 
 
 def _splice(old, new):
@@ -54,10 +74,10 @@ def _delta(base_id, base, image):
             fields[key] = value
         else:
             splices[key] = patch
-    return _dump({
+    return {
         "format": 2, "base": base_id, "fields": fields, "splices": splices,
         "drop": [key for key in base if key not in image],
-    })
+    }
 
 
 def _expand(frame, base):
